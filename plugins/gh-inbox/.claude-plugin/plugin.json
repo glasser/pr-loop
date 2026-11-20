@@ -1,0 +1,7 @@
+{
+  "name": "gh-inbox",
+  "version": "0.2.0",
+  "description": "A pane with your filtered GitHub notifications inbox and personal review requests, from the cache `pr-loop hub` keeps",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

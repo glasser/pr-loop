@@ -1,0 +1,11 @@
+{
+  "name": "pr-loop",
+  "owner": { "name": "glasser" },
+  "plugins": [
+    {
+      "name": "gh-inbox",
+      "source": "./plugins/gh-inbox",
+      "description": "A pane with your filtered GitHub notifications inbox and personal review requests, from the cache `pr-loop hub` keeps"
+    }
+  ]
+}
