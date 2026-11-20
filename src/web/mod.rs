@@ -902,7 +902,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// itself, dropping every tracker's cache (cheap — each refetches on its
 /// next poll).
 #[cfg(unix)]
-fn restart_self() {
+pub(crate) fn restart_self() {
     use std::os::unix::process::CommandExt;
     thread::sleep(Duration::from_millis(200));
     let exe = match std::env::current_exe() {

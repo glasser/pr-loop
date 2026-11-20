@@ -354,6 +354,20 @@ fn handle(mut request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()
         return handle_inbox_refresh(request, shared, INBOX_REFRESH_WAIT);
     }
 
+    // Restart the whole hub (re-exec), e.g. after a rebuild. The same action
+    // the per-PR pages offer, available from the root page too.
+    if method == Method::Post && path == "/api/restart" {
+        #[cfg(unix)]
+        {
+            thread::spawn(web::restart_self);
+            return respond_json(request, "{}", 200);
+        }
+        #[cfg(not(unix))]
+        {
+            return respond_json(request, r#"{"error":"restart is only supported on Unix"}"#, 501);
+        }
+    }
+
     // Root page — always the chooser.
     if method == Method::Get && path == "/" {
         return serve_root(request, shared);
@@ -522,10 +536,11 @@ fn respond_redirect(request: tiny_http::Request, code: u16, location: &str) -> R
 
 fn serve_root(request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()> {
     let peers = snapshot_peers(shared, None);
+    let update_available = shared.update_available.load(Ordering::Relaxed);
     let body = if peers.is_empty() {
-        render_none_page()
+        render_none_page(update_available)
     } else {
-        render_chooser_page(&peers)
+        render_chooser_page(&peers, update_available)
     };
     let resp = Response::from_string(body).with_header(content_type("text/html; charset=utf-8"));
     request
@@ -544,21 +559,58 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn render_none_page() -> String {
+/// A "restart the hub" button for the root page. It's always there; when the
+/// binary has been rebuilt it's highlighted and says so. After the POST it
+/// waits for the re-exec'd hub to answer again, then reloads.
+fn restart_control(update_available: bool) -> String {
+    let (class, label) = if update_available {
+        ("restart updated", "pr-loop updated — restart hub")
+    } else {
+        ("restart", "Restart hub")
+    };
+    format!(
+        r#"<div class="restart-row"><button class="{class}" id="restart">{label}</button></div>
+<script>
+document.getElementById('restart').addEventListener('click', async (e) => {{
+  const b = e.currentTarget;
+  b.disabled = true;
+  b.textContent = 'Restarting…';
+  try {{ await fetch('/api/restart', {{ method: 'POST' }}); }} catch (_) {{}}
+  for (let i = 0; i < 40; i++) {{
+    await new Promise((r) => setTimeout(r, 500));
+    try {{ if ((await fetch('/', {{ cache: 'no-store' }})).ok) break; }} catch (_) {{}}
+  }}
+  location.reload();
+}});
+</script>"#
+    )
+}
+
+const RESTART_CSS: &str = ".restart-row { text-align: right; margin-bottom: 12px; }
+.restart { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 12px;
+           border: 1px solid #d0d7de; background: #f6f8fa; color: #1f2328; cursor: pointer; }
+.restart:hover:not(:disabled) { border-color: #0969da; }
+.restart.updated { background: #ddf4ff; border-color: #0969da; color: #0969da; font-weight: 600; }
+.restart:disabled { opacity: 0.6; cursor: default; }";
+
+fn render_none_page(update_available: bool) -> String {
     r#"<!doctype html><html><head><meta charset="utf-8"><title>pr-loop hub</title>
 <style>
 body { font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
        max-width: 480px; margin: 80px auto; padding: 0 16px; color: #1f2328; }
 h1 { font-size: 18px; }
 code { background: #f6f8fa; padding: 2px 5px; border-radius: 4px; }
+{restart_css}
 </style></head><body>
+{restart}
 <h1>No recently-active PRs</h1>
 <p>Run any <code>pr-loop</code> command in a PR checkout and refresh this page.</p>
 </body></html>"#
-        .to_string()
+        .replace("{restart_css}", RESTART_CSS)
+        .replace("{restart}", &restart_control(update_available))
 }
 
-pub fn render_chooser_page(peers: &[PeerInfo]) -> String {
+pub fn render_chooser_page(peers: &[PeerInfo], update_available: bool) -> String {
     let cards = peers
         .iter()
         .map(|p| {
@@ -609,10 +661,14 @@ h1 {{ font-size: 18px; margin-bottom: 16px; }}
 .title {{ font-weight: 600; margin-top: 2px; }}
 .meta {{ margin-top: 4px; font-size: 12px; color: #656d76; }}
 .attn {{ color: #cf222e; font-weight: 600; }}
+{restart_css}
 </style></head><body>
+{restart}
 <h1>Recently active PRs</h1>
 {cards}
 </body></html>"#,
+        restart_css = RESTART_CSS,
+        restart = restart_control(update_available),
     )
 }
 
@@ -872,7 +928,7 @@ mod tests {
             unresolved_threads: 2,
             needs_response: 1,
         }];
-        let html = render_chooser_page(&peers);
+        let html = render_chooser_page(&peers, false);
         assert!(html.contains(r#"href="/pr/a/b/7/""#));
         assert!(html.contains("hello"));
         assert!(html.contains("1 needs reply"));
@@ -880,9 +936,22 @@ mod tests {
 
     #[test]
     fn none_page_is_non_empty() {
-        let html = render_none_page();
+        let html = render_none_page(false);
         assert!(html.contains("No"));
         assert!(html.contains("pr-loop"));
+    }
+
+    #[test]
+    fn root_pages_offer_restart() {
+        for html in [render_none_page(false), render_chooser_page(&[], false)] {
+            assert!(html.contains("/api/restart"));
+            assert!(html.contains(">Restart hub<"));
+            assert!(!html.contains("{restart"));
+        }
+        for html in [render_none_page(true), render_chooser_page(&[], true)] {
+            assert!(html.contains("pr-loop updated — restart hub"));
+            assert!(html.contains(r#"class="restart updated""#));
+        }
     }
 
     fn empty_hub_shared() -> Arc<HubShared> {
