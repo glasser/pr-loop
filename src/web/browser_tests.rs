@@ -97,9 +97,15 @@ fn start_test_server_full(
     let port = listener.local_addr().expect("local_addr").port();
     let server = tiny_http::Server::from_listener(listener, None).expect("tiny_http server");
 
+    let allowed = crate::hub_guard::AllowedHosts::new(&[], port, &[]);
     thread::spawn(move || {
         let empty_peers: Vec<PeerInfo> = Vec::new();
         for request in server.incoming_requests() {
+            // the same checks the hub makes before routing to a tracker
+            if let Err(refusal) = crate::hub_guard::check_request(&allowed, &request) {
+                let _ = crate::hub_guard::refuse(request, refusal);
+                continue;
+            }
             let path = request.url().split('?').next().unwrap_or("/").to_string();
             let current_id = instance_id.lock().unwrap().clone();
             let ctx = RequestContext {
@@ -794,9 +800,15 @@ fn start_test_server_with_shared_state(state: State) -> (String, Arc<Shared>) {
     let server = tiny_http::Server::from_listener(listener, None).expect("tiny_http server");
 
     let shared_for_server = Arc::clone(&shared);
+    let allowed = crate::hub_guard::AllowedHosts::new(&[], port, &[]);
     thread::spawn(move || {
         let empty_peers: Vec<PeerInfo> = Vec::new();
         for request in server.incoming_requests() {
+            // the same checks the hub makes before routing to a tracker
+            if let Err(refusal) = crate::hub_guard::check_request(&allowed, &request) {
+                let _ = crate::hub_guard::refuse(request, refusal);
+                continue;
+            }
             let path = request.url().split('?').next().unwrap_or("/").to_string();
             let ctx = RequestContext {
                 update_available: false,
@@ -1301,4 +1313,163 @@ fn refresh_button_polls_and_shows_the_result() {
     );
     assert_eq!(js_json(&tab, "document.getElementById('notice').hidden"), serde_json::json!(true));
     wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 0 · 1 rev'");
+}
+
+// -- The checks the hub makes on every request (see hub_guard.rs) -------------
+
+/// The sync button's POST carries the header the hub requires, so it still
+/// gets through the checks and pokes the tracker.
+#[test]
+fn sync_button_still_pokes_through_the_request_checks() {
+    let (base, shared) = start_test_server_with_shared_state(State {
+        pr: Some(pr_dto("open", false, false)),
+        last_fetched_at: Some("2024-01-01T00:00:00Z".to_string()),
+        ..Default::default()
+    });
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    let button = navigate_and_wait_for(&tab, &base, ".sync-btn");
+    assert!(!shared.has_pending_poke());
+    button.click().expect("click sync");
+    for _ in 0..100 {
+        if shared.has_pending_poke() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the sync button's POST never reached the tracker");
+}
+
+/// The root page's restart button sends the header too. The page's `fetch`
+/// is replaced with a recorder, so nothing is actually restarted.
+#[test]
+fn root_restart_button_sends_the_marker_header() {
+    let port = crate::hub::serve_test_hub(Vec::new(), None, None, Duration::from_secs(5));
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("http://127.0.0.1:{port}/"), "#restart");
+    // sessionStorage, because the page reloads itself once "restarted"
+    tab.evaluate(
+        "window.fetch = async (url, init) => {
+           const calls = JSON.parse(sessionStorage.getItem('calls') || '[]');
+           calls.push({ url: String(url), init: init || {} });
+           sessionStorage.setItem('calls', JSON.stringify(calls));
+           return { ok: true, status: 200 };
+         };",
+        false,
+    )
+    .expect("replace fetch");
+    tab.find_element("#restart").expect("restart").click().expect("click");
+    wait_for_js(&tab, "JSON.parse(sessionStorage.getItem('calls') || '[]').some((c) => c.url === '/api/restart')");
+    let calls = js_json(&tab, "JSON.parse(sessionStorage.getItem('calls'))");
+    let restart = calls.as_array().unwrap().iter().find(|c| c["url"] == "/api/restart").unwrap();
+    assert_eq!(restart["init"]["method"], "POST");
+    assert_eq!(restart["init"]["headers"]["X-Pr-Loop"], "1");
+}
+
+/// A page with nothing on it, served from its own port: some other site.
+fn start_other_site() -> u16 {
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("other site");
+    let port = server.server_addr().to_ip().unwrap().port();
+    thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let page = tiny_http::Response::from_string("<!doctype html><title>elsewhere</title><p id=\"here\">elsewhere</p>")
+                .with_header(content_type("text/html; charset=utf-8"));
+            let _ = request.respond(page);
+        }
+    });
+    port
+}
+
+/// What a page can do to the hub with `fetch` and `<img>`, as JSON: for each
+/// attempt, `sent:<response type>:<status>` or `error:<name>`.
+fn attempts_js(hub: &str) -> String {
+    format!(
+        r#"(async () => {{
+  const hub = '{hub}';
+  const poke = hub + '/pr/acme/widgets/7/api/poke';
+  const out = {{}};
+  const attempt = async (name, send) => {{
+    try {{ const r = await send(); out[name] = `sent:${{r.type}}:${{r.status}}`; }}
+    catch (e) {{ out[name] = `error:${{e.name}}`; }}
+  }};
+  await attempt('marked', () => fetch(poke, {{ method: 'POST', headers: {{ 'X-Pr-Loop': '1' }} }}));
+  await attempt('markedJson', () => fetch(poke, {{ method: 'POST', headers: {{ 'X-Pr-Loop': '1', 'Content-Type': 'application/json' }}, body: '{{}}' }}));
+  await attempt('simple', () => fetch(poke, {{ method: 'POST', mode: 'no-cors', body: '{{}}' }}));
+  await attempt('form', () => fetch(poke, {{ method: 'POST', mode: 'no-cors', headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }}, body: 'a=b' }}));
+  await attempt('del', () => fetch(hub + '/pr/acme/widgets/7/api/commits/abc/reword', {{ method: 'DELETE' }}));
+  await attempt('readInbox', () => fetch(hub + '/api/inbox'));
+  await attempt('readState', () => fetch(hub + '/pr/acme/widgets/7/api/state'));
+  await attempt('readOpaque', () => fetch(hub + '/api/inbox', {{ mode: 'no-cors' }}));
+  out.img = await new Promise((done) => {{
+    const img = new Image();
+    img.onload = () => done('loaded');
+    img.onerror = () => done('error');
+    img.src = hub + '/pr/acme/widgets/99/';
+  }});
+  return JSON.stringify(out);
+}})()"#
+    )
+}
+
+fn run_attempts(tab: &Tab, hub: &str) -> serde_json::Value {
+    match tab.evaluate(&attempts_js(hub), true).expect("evaluate").value {
+        Some(serde_json::Value::String(s)) => serde_json::from_str(&s).expect("JSON"),
+        other => panic!("attempts gave {other:?}"),
+    }
+}
+
+/// A page on another origin can't make the hub do anything, read anything
+/// from it, or start it tracking a PR; the hub's own pages still can.
+#[test]
+fn pages_on_other_origins_cannot_act_on_or_read_the_hub() {
+    let tracker = idle_tracker_for_test("acme", "widgets", 7);
+    let cache = write_inbox_cache("browser-cross-origin", &sample_inbox());
+    let port = crate::hub::serve_test_hub(vec![Arc::clone(&tracker)], None, Some(cache), Duration::from_secs(5));
+    let hub = format!("http://127.0.0.1:{port}");
+    let tracked = || -> u64 {
+        let nav: serde_json::Value = reqwest::blocking::get(format!("{hub}/api/nav")).unwrap().json().unwrap();
+        nav["prs"].as_u64().unwrap()
+    };
+    let other = start_other_site();
+
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    // Another port on the same address is "same-site" to the browser;
+    // another name is "cross-site". Neither is the hub.
+    for elsewhere in [format!("http://127.0.0.1:{other}/"), format!("http://localhost:{other}/")] {
+        navigate_and_wait_for(&tab, &elsewhere, "#here");
+        let got = run_attempts(&tab, &hub);
+        // With the header the hub requires, the browser asks first (a
+        // preflight), is refused, and never sends the POST. Same for DELETE.
+        assert_eq!(got["marked"], "error:TypeError", "{elsewhere}: {got}");
+        assert_eq!(got["markedJson"], "error:TypeError", "{elsewhere}: {got}");
+        assert_eq!(got["del"], "error:TypeError", "{elsewhere}: {got}");
+        // Without it the POST is sent (the page can't see what came back),
+        // and the hub refuses it.
+        assert_eq!(got["simple"], "sent:opaque:0", "{elsewhere}: {got}");
+        assert_eq!(got["form"], "sent:opaque:0", "{elsewhere}: {got}");
+        // Nothing can be read.
+        assert_eq!(got["readInbox"], "error:TypeError", "{elsewhere}: {got}");
+        assert_eq!(got["readState"], "error:TypeError", "{elsewhere}: {got}");
+        assert_eq!(got["readOpaque"], "sent:opaque:0", "{elsewhere}: {got}");
+        assert_eq!(got["img"], "error", "{elsewhere}: {got}");
+
+        assert!(!tracker.has_pending_poke(), "{elsewhere}");
+        // the <img> didn't start the hub tracking the PR it named
+        assert_eq!(tracked(), 1, "{elsewhere}");
+    }
+
+    // The very same requests from one of the hub's own pages.
+    navigate_and_wait_for(&tab, &format!("{hub}/"), "#restart");
+    let got = run_attempts(&tab, &hub);
+    assert_eq!(got["marked"], "sent:basic:200", "{got}");
+    assert!(tracker.has_pending_poke());
+    assert_eq!(got["readInbox"], "sent:basic:200", "{got}");
+    assert_eq!(got["readState"], "sent:basic:200", "{got}");
+    // still refused without the header, wherever it's from
+    assert_eq!(got["simple"], "sent:basic:403", "{got}");
+    assert_eq!(got["form"], "sent:basic:403", "{got}");
+    // (visiting a PR's page is how a browser starts the hub tracking it)
+    assert_eq!(tracked(), 2);
 }

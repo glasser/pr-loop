@@ -548,6 +548,12 @@ impl RefreshHandle {
         if requests.was_ok { RefreshOutcome::Refreshed } else { RefreshOutcome::Failed }
     }
 
+    /// Whether anyone has ever asked for a refresh.
+    #[cfg(test)]
+    pub(crate) fn is_requested(&self) -> bool {
+        self.requests.lock().unwrap().requested > 0
+    }
+
     /// The newest request so far, if nobody has served it yet.
     fn pending(&self) -> (u64, bool) {
         let requests = self.requests.lock().unwrap();

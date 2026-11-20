@@ -37,8 +37,20 @@
 // Use one stable URL (http://127.0.0.1:10099/) as your bookmark and never
 // chase per-PR processes or ports. With a Tailscale bind address added in
 // config, the same URL works from your phone.
+//
+// Every request is checked by `crate::hub_guard` before any of the routing
+// above: the `Host` it's addressed to, where the browser says it came from,
+// and, for anything that changes state, the `X-Pr-Loop` header. See that
+// file for what each check is for. One consequence for the "tracker from a
+// browser visit" behavior: a page on another site can't trigger it (an
+// `<img>` or a link pointing at a PR path is refused by the `Sec-Fetch-Site`
+// check) in browsers that send that header to the hub, which is all current
+// ones on loopback. On a non-loopback bind over plain http browsers don't
+// send it, so there another site can still make the hub start tracking (that
+// is, polling, read-only) a PR of its choosing. It can't read anything back.
 
 use crate::github::PrContext;
+use crate::hub_guard::{self, AllowedHosts};
 use crate::inbox::poller::{self, RefreshHandle, RefreshOutcome};
 use crate::web::{self, PeerInfo, RequestContext, Shared};
 use anyhow::{Context, Result};
@@ -79,8 +91,18 @@ pub fn run(binds: &[String], port: u16, cfg: &crate::config::Config) -> Result<(
         listeners.push((bind.clone(), listener));
     }
 
+    let allowed_hosts = AllowedHosts::new(&bind_list, port, &cfg.hub_allowed_hosts());
+    if bind_list.iter().any(|b| b.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified())) {
+        eprintln!(
+            "pr-loop hub: bound to a wildcard address; requests are only answered when addressed to \
+a loopback name or a name listed in [hub] allowed_hosts"
+        );
+    }
+
     let shared = Arc::new(HubShared {
         trackers: Mutex::new(HashMap::new()),
+        allowed_hosts,
+        spawn_tracker: web::spawn_tracker,
         update_available: Arc::new(AtomicBool::new(false)),
         server_instance_id: new_server_instance_id(),
         inbox: start_inbox(cfg),
@@ -151,6 +173,11 @@ fn new_server_instance_id() -> String {
 
 struct HubShared {
     trackers: Mutex<HashMap<PrKey, Arc<Shared>>>,
+    /// The `Host` values this hub answers to (see `crate::hub_guard`).
+    allowed_hosts: AllowedHosts,
+    /// How a tracker for a newly seen PR is made: `web::spawn_tracker`,
+    /// except in tests, which mustn't start polling GitHub.
+    spawn_tracker: fn(PrContext, PathBuf, Option<u32>) -> Arc<Shared>,
     update_available: Arc<AtomicBool>,
     server_instance_id: String,
     /// The inbox poller's doorbell, when `[inbox]` is enabled.
@@ -192,10 +219,11 @@ fn start_inbox(cfg: &crate::config::Config) -> Option<Arc<RefreshHandle>> {
     }
 }
 
-/// Header `POST /api/inbox/refresh` must carry. A web page in a browser on
-/// this machine can make the browser POST to 127.0.0.1, but not with a
+/// Header every POST (and DELETE) to the hub must carry, `/api/inbox/refresh`
+/// included; `hub_guard` enforces it before routing. A web page in a browser
+/// on this machine can make the browser POST to 127.0.0.1, but not with a
 /// custom header (that needs a CORS preflight, which the hub never grants).
-pub const INBOX_REFRESH_HEADER: &str = "X-Pr-Loop";
+pub const INBOX_REFRESH_HEADER: &str = hub_guard::MARKER_HEADER;
 /// How long the hub lets a refresh request wait for the poll to finish.
 const INBOX_REFRESH_WAIT: Duration = Duration::from_secs(90);
 /// How long `pr-loop inbox refresh` waits for the hub's answer.
@@ -248,11 +276,11 @@ h1 {{ font-size: 18px; margin-top: 48px; }}
 /// Whether a request to `/api/inbox/refresh` may trigger a poll; if not, the
 /// status and body to refuse it with. Like the rest of the inbox, it only
 /// listens to this machine. It answers with whether the poll worked and
-/// nothing else.
+/// nothing else. (That a POST carries the `X-Pr-Loop` header was already
+/// checked, for this route as for every other, by `hub_guard`.)
 fn inbox_refresh_gate(
     method: &Method,
     peer: Option<std::net::IpAddr>,
-    has_header: bool,
     is_enabled: bool,
 ) -> std::result::Result<(), (u16, String)> {
     if !is_this_machine(peer) {
@@ -260,9 +288,6 @@ fn inbox_refresh_gate(
     }
     if *method != Method::Post {
         return Err((405, r#"{"status":"method not allowed"}"#.to_string()));
-    }
-    if !has_header {
-        return Err((403, r#"{"status":"forbidden"}"#.to_string()));
     }
     if !is_enabled {
         return Err((404, r#"{"status":"disabled"}"#.to_string()));
@@ -279,12 +304,8 @@ fn refresh_outcome_response(outcome: RefreshOutcome) -> (u16, &'static str) {
 }
 
 fn handle_inbox_refresh(request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()> {
-    let has_header = request
-        .headers()
-        .iter()
-        .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case(INBOX_REFRESH_HEADER));
     let peer = request.remote_addr().map(|a| a.ip());
-    if let Err((status, body)) = inbox_refresh_gate(request.method(), peer, has_header, shared.inbox.is_some()) {
+    if let Err((status, body)) = inbox_refresh_gate(request.method(), peer, shared.inbox.is_some()) {
         return respond_json(request, &body, status);
     }
     let Some(handle) = shared.inbox.clone() else { unreachable!("the gate checked") };
@@ -432,6 +453,11 @@ struct RegisterReq {
 }
 
 fn handle(mut request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()> {
+    // Before anything else, and before any tracker is created or touched.
+    if let Err(refusal) = hub_guard::check_request(&shared.allowed_hosts, &request) {
+        return hub_guard::refuse(request, refusal);
+    }
+
     let method = request.method().clone();
     let raw_url = request.url().to_string();
     let path = raw_url.split('?').next().unwrap_or("").to_string();
@@ -555,7 +581,7 @@ fn register(shared: &Arc<HubShared>, req: RegisterReq) {
                 "pr-loop hub: now tracking {}/{} #{}",
                 pr_context.owner, pr_context.repo, pr_context.pr_number
             );
-            let tracker = web::spawn_tracker(
+            let tracker = (shared.spawn_tracker)(
                 pr_context,
                 PathBuf::from(&req.checkout_path),
                 req.claude_pid,
@@ -585,7 +611,7 @@ fn get_or_create_tracker(shared: &Arc<HubShared>, key: &PrKey, pr: &PrRoute) -> 
             };
             // No real checkout path or Claude PID to offer — the git-ref
             // and cc_status lookups that would use them already fail soft.
-            web::spawn_tracker(pr_context, PathBuf::new(), None)
+            (shared.spawn_tracker)(pr_context, PathBuf::new(), None)
         })
         .clone()
 }
@@ -701,7 +727,7 @@ document.getElementById('restart').addEventListener('click', async (e) => {{
   const b = e.currentTarget;
   b.disabled = true;
   b.textContent = 'Restarting…';
-  try {{ await fetch('/api/restart', {{ method: 'POST' }}); }} catch (_) {{}}
+  try {{ await fetch('/api/restart', {{ method: 'POST', headers: {{ 'X-Pr-Loop': '1' }} }}); }} catch (_) {{}}
   for (let i = 0; i < 40; i++) {{
     await new Promise((r) => setTimeout(r, 500));
     try {{ if ((await fetch('/', {{ cache: 'no-store' }})).ok) break; }} catch (_) {{}}
@@ -820,7 +846,10 @@ h1 {{ font-size: 18px; margin-bottom: 16px; }}
 /// Callers must never fail the command over this — it's purely so the web UI
 /// picks the PR up; a non-fatal notice is the right response to `false`.
 pub fn notify_register(pr_context: &PrContext, checkout_path: &Path) -> bool {
-    let port = crate::config::load().hub_port();
+    register_at(crate::config::load().hub_port(), pr_context, checkout_path)
+}
+
+fn register_at(port: u16, pr_context: &PrContext, checkout_path: &Path) -> bool {
     let url = format!("http://127.0.0.1:{}/api/register", port);
     let claude_pid: Option<u32> = std::env::var("CLAUDE_PID")
         .ok()
@@ -840,6 +869,7 @@ pub fn notify_register(pr_context: &PrContext, checkout_path: &Path) -> bool {
     };
     client
         .post(&url)
+        .header(hub_guard::MARKER_HEADER, "1")
         .json(&body)
         .send()
         .map(|r| r.status().is_success())
@@ -857,7 +887,10 @@ pub fn pr_page_url(port: u16, owner: &str, repo: &str, pr_number: u64) -> String
 /// `pr-loop reply`. Silently does nothing if the hub or the tracker isn't up
 /// — same "don't fail the command over this" rule as `notify_register`.
 pub fn poke(pr_context: &PrContext) -> bool {
-    let port = crate::config::load().hub_port();
+    poke_at(crate::config::load().hub_port(), pr_context)
+}
+
+fn poke_at(port: u16, pr_context: &PrContext) -> bool {
     let url = format!(
         "http://127.0.0.1:{}/pr/{}/{}/{}/api/poke",
         port, pr_context.owner, pr_context.repo, pr_context.pr_number
@@ -870,6 +903,7 @@ pub fn poke(pr_context: &PrContext) -> bool {
     };
     client
         .post(&url)
+        .header(hub_guard::MARKER_HEADER, "1")
         .send()
         .map(|r| r.status().is_success())
         .unwrap_or(false)
@@ -1013,6 +1047,8 @@ pub(crate) fn serve_test_hub(
         .collect();
     let shared = Arc::new(HubShared {
         trackers: Mutex::new(trackers),
+        allowed_hosts: AllowedHosts::new(&["127.0.0.1".to_string()], port, &[]),
+        spawn_tracker: idle_tracker,
         update_available: Arc::new(AtomicBool::new(false)),
         server_instance_id: "test-instance".to_string(),
         inbox,
@@ -1025,6 +1061,12 @@ pub(crate) fn serve_test_hub(
         }
     });
     port
+}
+
+/// What a test hub "spawns" for a newly seen PR: a tracker that never polls.
+#[cfg(test)]
+fn idle_tracker(pr: PrContext, _checkout_path: PathBuf, _claude_pid: Option<u32>) -> Arc<Shared> {
+    web::idle_tracker_for_test(&pr.owner, &pr.repo, pr.pr_number)
 }
 
 #[cfg(test)]
@@ -1123,6 +1165,8 @@ mod tests {
     fn empty_hub_shared() -> Arc<HubShared> {
         Arc::new(HubShared {
             trackers: Mutex::new(HashMap::new()),
+            allowed_hosts: AllowedHosts::new(&[], crate::config::DEFAULT_HUB_PORT, &[]),
+            spawn_tracker: idle_tracker,
             update_available: Arc::new(AtomicBool::new(false)),
             server_instance_id: "test-instance".to_string(),
             inbox: None,
@@ -1134,25 +1178,23 @@ mod tests {
     const LOOPBACK: Option<std::net::IpAddr> = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 
     #[test]
-    fn inbox_refresh_gate_allows_only_local_marked_posts() {
-        assert_eq!(inbox_refresh_gate(&Method::Post, LOOPBACK, true, true), Ok(()));
-        assert_eq!(inbox_refresh_gate(&Method::Post, Some("::1".parse().unwrap()), true, true), Ok(()));
-        assert_eq!(inbox_refresh_gate(&Method::Post, Some("::ffff:127.0.0.1".parse().unwrap()), true, true), Ok(()));
+    fn inbox_refresh_gate_allows_only_local_posts() {
+        assert_eq!(inbox_refresh_gate(&Method::Post, LOOPBACK, true), Ok(()));
+        assert_eq!(inbox_refresh_gate(&Method::Post, Some("::1".parse().unwrap()), true), Ok(()));
+        assert_eq!(inbox_refresh_gate(&Method::Post, Some("::ffff:127.0.0.1".parse().unwrap()), true), Ok(()));
         // other machines (a tailnet peer, say) are refused before anything else
         for peer in ["100.64.1.2", "192.168.1.5", "::ffff:100.64.1.2", "fd7a:115c:a1e0::1"] {
-            let (status, body) = inbox_refresh_gate(&Method::Post, Some(peer.parse().unwrap()), true, true).unwrap_err();
+            let (status, body) = inbox_refresh_gate(&Method::Post, Some(peer.parse().unwrap()), true).unwrap_err();
             assert_eq!(status, 403, "{peer}");
             // and told why, whatever else is wrong with the request
             assert_eq!(body, inbox_local_only_json(), "{peer}");
-            let (status, body) = inbox_refresh_gate(&Method::Get, Some(peer.parse().unwrap()), false, false).unwrap_err();
+            let (status, body) = inbox_refresh_gate(&Method::Get, Some(peer.parse().unwrap()), false).unwrap_err();
             assert_eq!((status, body), (403, inbox_local_only_json()), "{peer}");
         }
-        assert_eq!(inbox_refresh_gate(&Method::Post, None, true, true).unwrap_err().0, 403);
-        assert_eq!(inbox_refresh_gate(&Method::Get, LOOPBACK, true, true).unwrap_err().0, 405);
-        // a browser's cross-site form POST carries no custom header
-        assert_eq!(inbox_refresh_gate(&Method::Post, LOOPBACK, false, true).unwrap_err().0, 403);
+        assert_eq!(inbox_refresh_gate(&Method::Post, None, true).unwrap_err().0, 403);
+        assert_eq!(inbox_refresh_gate(&Method::Get, LOOPBACK, true).unwrap_err().0, 405);
         assert_eq!(
-            inbox_refresh_gate(&Method::Post, LOOPBACK, true, false),
+            inbox_refresh_gate(&Method::Post, LOOPBACK, false),
             Err((404, r#"{"status":"disabled"}"#.to_string()))
         );
     }
@@ -1315,6 +1357,8 @@ mod tests {
     fn hub_shared_with_inbox_cache(inbox_cache: Option<PathBuf>) -> HubShared {
         HubShared {
             trackers: Mutex::new(HashMap::new()),
+            allowed_hosts: AllowedHosts::new(&[], crate::config::DEFAULT_HUB_PORT, &[]),
+            spawn_tracker: idle_tracker,
             update_available: Arc::new(AtomicBool::new(false)),
             server_instance_id: "test-instance".to_string(),
             inbox: None,
@@ -1419,7 +1463,10 @@ mod tests {
 
         // reading only: these aren't things to POST to, and nothing else
         // under /inbox or /api/inbox hands the cache out
-        let post = |p: &str| http.post(format!("http://127.0.0.1:{}{}", port, p)).send().unwrap().status().as_u16();
+        let post = |p: &str| {
+            let url = format!("http://127.0.0.1:{}{}", port, p);
+            http.post(url).header(INBOX_REFRESH_HEADER, "1").send().unwrap().status().as_u16()
+        };
         assert_eq!(post("/inbox"), 404);
         assert_eq!(post("/api/inbox"), 404);
         for path in ["/api/inbox/", "/api/inbox/cache", "/inbox/cache", "/inbox.json"] {
@@ -1433,6 +1480,289 @@ mod tests {
         let r = get("/api/inbox");
         assert_eq!((r.status().as_u16(), r.text().unwrap().as_str()), (404, r#"{"status":"disabled"}"#));
         assert_eq!(get("/api/nav").text().unwrap(), r#"{"inbox":null,"prs":0}"#);
+    }
+
+    /// One request written by hand, so the test controls every header
+    /// (`Host` included). Returns the status, the response headers
+    /// (lower-cased, one per line) and the body.
+    fn raw(port: u16, method: &str, path: &str, headers: &[&str], body: &str) -> (u16, String, String) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+        for h in headers {
+            req.push_str(h);
+            req.push_str("\r\n");
+        }
+        if !body.is_empty() || method == "POST" {
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        let response = String::from_utf8_lossy(&response).into_owned();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        (status, head.to_ascii_lowercase(), body.to_string())
+    }
+
+    /// A hub with one idle tracker (acme/widgets#7), an inbox cache, and a
+    /// poller that never answers. Returns the port, the tracker, and the
+    /// poller's doorbell.
+    fn guarded_hub(tag: &str) -> (u16, Arc<Shared>, Arc<RefreshHandle>) {
+        let tracker = web::idle_tracker_for_test("acme", "widgets", 7);
+        let inbox = Arc::new(RefreshHandle::default());
+        let port = serve_test_hub(
+            vec![Arc::clone(&tracker)],
+            Some(Arc::clone(&inbox)),
+            Some(write_sample_cache(tag)),
+            Duration::from_millis(50),
+        );
+        (port, tracker, inbox)
+    }
+
+    const PR: &str = "/pr/acme/widgets/7";
+
+    #[test]
+    fn requests_for_another_host_are_refused_before_routing() {
+        let (port, _tracker, _inbox) = guarded_hub("guard-host");
+        let good = format!("Host: 127.0.0.1:{port}");
+        let state = format!("{PR}/api/state");
+        let paths = ["/", "/inbox", "/api/inbox", "/api/nav", state.as_str(), "/pr/acme/widgets/99/"];
+
+        // addressed properly, everything answers (the last path "spawns" an
+        // idle tracker; undone below by checking the count first)
+        for path in &paths[..5] {
+            assert_eq!(raw(port, "GET", path, &[&good], "").0, 200, "{path}");
+        }
+        for name in ["localhost", "LOCALHOST", "[::1]"] {
+            assert_eq!(raw(port, "GET", "/api/nav", &[&format!("Host: {name}:{port}")], "").0, 200, "{name}");
+        }
+
+        // a rebound name, the right name on the wrong port, no port, no
+        // Host at all, two Hosts
+        let bad_hosts: Vec<Vec<String>> = vec![
+            vec![format!("Host: evil.example:{port}")],
+            vec!["Host: evil.example".to_string()],
+            vec!["Host: 127.0.0.1".to_string()],
+            vec![format!("Host: 127.0.0.1:{}", port.wrapping_add(1))],
+            vec![format!("Host: 127.0.0.1.evil.example:{port}")],
+            vec![format!("Host: <script>alert(1)</script>:{port}")],
+            vec![],
+            vec![good.clone(), format!("Host: evil.example:{port}")],
+        ];
+        for bad in &bad_hosts {
+            let headers: Vec<&str> = bad.iter().map(String::as_str).collect();
+            for path in paths {
+                let (status, head, body) = raw(port, "GET", path, &headers, "");
+                assert_eq!(status, 421, "{bad:?} {path}");
+                assert!(head.contains("content-type: text/plain"), "{head}");
+                assert!(body.starts_with("pr-loop hub: this request's Host header"), "{body}");
+                // nothing of the inbox or the PR, and nothing echoed
+                assert!(!body.contains("Thing") && !body.contains("widgets") && !body.contains("evil"), "{body}");
+                assert!(!body.contains('<'), "{body}");
+            }
+            // and POSTs, marked or not
+            let mut marked = headers.clone();
+            marked.push("X-Pr-Loop: 1");
+            assert_eq!(raw(port, "POST", &format!("{PR}/api/poke"), &marked, "{}").0, 421, "{bad:?}");
+        }
+        // none of that created a tracker for the PR nobody had asked about
+        let nav: serde_json::Value = serde_json::from_str(&raw(port, "GET", "/api/nav", &[&good], "").2).unwrap();
+        assert_eq!(nav["prs"], 1);
+    }
+
+    #[test]
+    fn posts_without_the_marker_header_do_nothing() {
+        let (port, tracker, inbox) = guarded_hub("guard-marker");
+        let host = format!("Host: 127.0.0.1:{port}");
+        let register = r#"{"owner":"acme","repo":"gadgets","pr_number":3,"checkout_path":"/tmp"}"#;
+        let prs = || {
+            let nav: serde_json::Value = serde_json::from_str(&raw(port, "GET", "/api/nav", &[&host], "").2).unwrap();
+            nav["prs"].as_u64().unwrap()
+        };
+
+        // What another site can make a browser send without a preflight: a
+        // "simple" POST, its body dressed as text, a form, or nothing.
+        let routes: Vec<(String, &str)> = vec![
+            (format!("{PR}/api/clean-threads"), ""),
+            (format!("{PR}/api/clean-threads"), "{}"),
+            (format!("{PR}/api/threads/T_1/reply"), r#"{"body":"hello"}"#),
+            (format!("{PR}/api/threads/T_1/resolve"), ""),
+            (format!("{PR}/api/commits/abc123/reword"), r#"{"message":"hello"}"#),
+            (format!("{PR}/api/restart"), ""),
+            (format!("{PR}/api/poke"), ""),
+            ("/api/restart".to_string(), ""),
+            ("/api/register".to_string(), register),
+            ("/api/inbox/refresh".to_string(), ""),
+            // a PR nobody tracks: not even a tracker comes of it
+            ("/pr/acme/widgets/99/api/poke".to_string(), ""),
+        ];
+        for (path, body) in &routes {
+            for content_type in [
+                None,
+                Some("Content-Type: text/plain"),
+                Some("Content-Type: application/x-www-form-urlencoded"),
+                Some("Content-Type: multipart/form-data; boundary=x"),
+                // a JSON content type is not what the hub goes by
+                Some("Content-Type: application/json"),
+            ] {
+                let mut headers = vec![host.as_str()];
+                headers.extend(content_type);
+                let (status, head, text) = raw(port, "POST", path, &headers, body);
+                assert_eq!(status, 403, "{path} {content_type:?}");
+                assert!(text.contains("X-Pr-Loop"), "{text}");
+                assert!(!head.contains("access-control-"), "{head}");
+            }
+        }
+        // DELETE is held to the same rule
+        let reword = format!("{PR}/api/commits/abc123/reword");
+        assert_eq!(raw(port, "DELETE", &reword, &[&host], "").0, 403);
+
+        // Nothing happened: the tracker wasn't poked, no PR was registered or
+        // tracked, the poller wasn't asked to poll, and this process wasn't
+        // re-exec'd (it's still here to say so).
+        assert!(!tracker.has_pending_poke());
+        assert_eq!(prs(), 1);
+        assert!(!inbox.is_requested());
+
+        // With the header, the same routes act. (Only the ones that touch
+        // nothing outside this process are tried.)
+        let marked = [host.as_str(), "X-Pr-Loop: 1"];
+        assert_eq!(raw(port, "POST", &format!("{PR}/api/poke"), &marked, "").0, 200);
+        assert!(tracker.has_pending_poke());
+        // whatever the body is called
+        assert_eq!(raw(port, "POST", "/api/register", &[&host, "x-pr-loop: yes", "Content-Type: text/plain"], register).0, 200);
+        assert_eq!(prs(), 2);
+        // the poller here never answers: asked, then given up on
+        assert_eq!(raw(port, "POST", "/api/inbox/refresh", &marked, "").0, 504);
+    }
+
+    #[test]
+    fn requests_from_other_sites_pages_are_refused() {
+        let (port, tracker, _inbox) = guarded_hub("guard-site");
+        let host = format!("Host: 127.0.0.1:{port}");
+        let poke = format!("{PR}/api/poke");
+        let state = format!("{PR}/api/state");
+
+        for site in ["cross-site", "same-site"] {
+            let from = format!("Sec-Fetch-Site: {site}");
+            // reading: the inbox, a PR's state, pages; and the <img> that
+            // would have started tracking a PR
+            for path in ["/", "/inbox", "/api/inbox", "/api/nav", state.as_str(), "/pr/acme/widgets/99/"] {
+                let (status, _, body) = raw(port, "GET", path, &[&host, &from], "");
+                assert_eq!(status, 403, "{site} {path}");
+                assert!(body.contains("another site") && !body.contains("Thing"), "{body}");
+            }
+            // even as a top-level navigation
+            let nav = [host.as_str(), from.as_str(), "Sec-Fetch-Mode: navigate", "Sec-Fetch-Dest: document"];
+            assert_eq!(raw(port, "GET", "/pr/acme/widgets/99/", &nav, "").0, 403, "{site}");
+            // acting, even with the marker header
+            assert_eq!(raw(port, "POST", &poke, &[&host, &from, "X-Pr-Loop: 1"], "").0, 403, "{site}");
+        }
+        assert!(!tracker.has_pending_poke());
+
+        // a hub page, the address bar, or not a browser
+        for from in [Some("Sec-Fetch-Site: same-origin"), Some("Sec-Fetch-Site: none"), None] {
+            let mut headers = vec![host.as_str()];
+            headers.extend(from);
+            assert_eq!(raw(port, "GET", "/api/inbox", &headers, "").0, 200, "{from:?}");
+            assert_eq!(raw(port, "GET", &state, &headers, "").0, 200, "{from:?}");
+        }
+        let nav: serde_json::Value = serde_json::from_str(&raw(port, "GET", "/api/nav", &[&host], "").2).unwrap();
+        assert_eq!(nav["prs"], 1);
+
+        // a POST naming an origin that isn't the hub's
+        let hub_origin = format!("Origin: http://127.0.0.1:{port}");
+        assert_eq!(raw(port, "POST", &poke, &[&host, "X-Pr-Loop: 1", "Origin: http://evil.example"], "").0, 403);
+        assert!(!tracker.has_pending_poke());
+        assert_eq!(raw(port, "POST", &poke, &[&host, "X-Pr-Loop: 1", &hub_origin, "Sec-Fetch-Site: same-origin"], "").0, 200);
+        assert!(tracker.has_pending_poke());
+    }
+
+    #[test]
+    fn preflights_are_never_approved_and_nothing_sends_cors_headers() {
+        let (port, tracker, _inbox) = guarded_hub("guard-cors");
+        let host = format!("Host: 127.0.0.1:{port}");
+        let poke = format!("{PR}/api/poke");
+
+        // the preflight a browser sends before another origin's POST with a
+        // custom header
+        for path in [poke.as_str(), "/api/restart", "/api/inbox/refresh", "/api/inbox", "/", "/pr/acme/widgets/99/"] {
+            let (status, head, _) = raw(
+                port,
+                "OPTIONS",
+                path,
+                &[
+                    &host,
+                    "Origin: http://evil.example",
+                    "Access-Control-Request-Method: POST",
+                    "Access-Control-Request-Headers: x-pr-loop",
+                ],
+                "",
+            );
+            assert_eq!(status, 405, "{path}");
+            assert!(!head.contains("access-control-"), "{head}");
+        }
+        assert!(!tracker.has_pending_poke());
+
+        // and no other response has them either, asked for or not
+        let origin = "Origin: http://evil.example";
+        for (method, path, headers) in [
+            ("GET", "/", vec![host.as_str(), origin]),
+            ("GET", "/inbox", vec![host.as_str(), origin]),
+            ("GET", "/api/inbox", vec![host.as_str(), origin]),
+            ("GET", "/api/nav", vec![host.as_str(), origin]),
+            ("GET", "/pr/acme/widgets/7/", vec![host.as_str(), origin]),
+            ("GET", "/pr/acme/widgets/7/api/state", vec![host.as_str(), origin]),
+            ("GET", "/nope", vec![host.as_str(), origin]),
+            ("POST", poke.as_str(), vec![host.as_str(), "X-Pr-Loop: 1"]),
+            ("POST", poke.as_str(), vec![host.as_str(), origin]),
+            ("GET", "/", vec!["Host: evil.example", origin]),
+        ] {
+            let (status, head, _) = raw(port, method, path, &headers, "");
+            assert_ne!(status, 0, "{method} {path}");
+            assert!(!head.contains("access-control-"), "{method} {path}: {head}");
+        }
+        let nav: serde_json::Value = serde_json::from_str(&raw(port, "GET", "/api/nav", &[&host], "").2).unwrap();
+        assert_eq!(nav["prs"], 1);
+    }
+
+    #[test]
+    fn hub_pages_and_the_cli_send_the_marker_header() {
+        // Every state-changing request a page makes goes through a helper
+        // that adds the header, or names it right there.
+        let index = include_str!("web/index.html");
+        assert!(index.contains("'X-Pr-Loop': '1'"));
+        for (name, page) in [("index.html", index), ("inbox.html", INBOX_HTML), ("hub_nav.html", web::HUB_NAV)] {
+            for (i, _) in page.match_indices("method: '") {
+                let before = &page[..i];
+                let via_helper = before.rfind("hubSend(") > before.rfind("fetch(");
+                let nearby = &page[i..(i + 200).min(page.len())];
+                assert!(
+                    via_helper || nearby.contains("X-Pr-Loop"),
+                    "{name}: a POST/DELETE without the X-Pr-Loop header: {nearby}"
+                );
+            }
+        }
+        for html in [render_none_page(false), render_chooser_page(&[], false)] {
+            assert!(html.contains("fetch('/api/restart', { method: 'POST', headers: { 'X-Pr-Loop': '1' } })"));
+        }
+
+        // The CLI's calls: register, poke, inbox refresh.
+        let (port, tracker, _inbox) = guarded_hub("guard-cli");
+        let pr = PrContext { owner: "acme".into(), repo: "widgets".into(), pr_number: 7 };
+        assert!(poke_at(port, &pr));
+        assert!(tracker.has_pending_poke());
+        let other = PrContext { owner: "acme".into(), repo: "gadgets".into(), pr_number: 3 };
+        assert!(register_at(port, &other, Path::new("/tmp")));
+        let host = format!("Host: 127.0.0.1:{port}");
+        let nav: serde_json::Value = serde_json::from_str(&raw(port, "GET", "/api/nav", &[&host], "").2).unwrap();
+        assert_eq!(nav["prs"], 2);
+        // (the poller here never answers, but the request got as far as asking)
+        assert_eq!(request_inbox_refresh(port, Duration::from_secs(10)), InboxRefresh::TimedOut);
     }
 
     #[test]

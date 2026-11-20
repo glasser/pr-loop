@@ -222,6 +222,57 @@ Both skills require the PR to be in draft mode when using `--maintain-status`.
 
 The project validates all GraphQL queries against GitHub's schema at test time. Query files are in `graphql/operation/` and the schema is in `graphql/schema/`. The source code uses `include_str!` to load queries from these files, ensuring the validated queries are the same ones used at runtime.
 
+## Security
+
+`pr-loop hub` is a local web server with no login, and some of its pages act
+on GitHub as you (replying, resolving, deleting pure-Claude threads). Any web
+page you visit can make your browser send requests to it, so the hub checks
+every request before doing anything with it:
+
+- **Host allowlist.** A request is answered only if its `Host` header is
+  `127.0.0.1`, `localhost` or `[::1]`, or one of the `[hub] bind` addresses,
+  with the hub's port. Anything else gets a `421`. This is what stops DNS
+  rebinding, where a site re-points its own hostname at `127.0.0.1` so that
+  your browser treats the hub as part of that site. If you reach the hub by a
+  DNS name (a Tailscale MagicDNS name, say), or bind a wildcard address
+  (`0.0.0.0`, `::`), list the names you use, without the port:
+
+  ```toml
+  [hub]
+  bind = ["127.0.0.1", "100.64.1.2"]
+  allowed_hosts = ["my-laptop.example.ts.net"]
+  ```
+
+- **`X-Pr-Loop` header on every POST and DELETE.** Requests that change
+  anything are refused with a `403` unless they carry an `X-Pr-Loop` header
+  (any value). The hub's own pages and the `pr-loop` CLI send it. A page on
+  another site can't: a browser only lets it add a custom header after asking
+  the hub's permission (a CORS preflight), and the hub never gives it. The
+  hub answers `OPTIONS` with a `405` and sends no `Access-Control-Allow-*`
+  header on anything, so other sites can't read its responses either. If you
+  script against the hub with `curl`, add `-H 'X-Pr-Loop: 1'`.
+
+- **`Sec-Fetch-Site`.** Browsers say whether a request was caused by a page
+  on another site. When that header is present and isn't `same-origin` (a hub
+  page) or `none` (the address bar, a bookmark, a link opened from a
+  terminal), the hub refuses the request with a `403`, reads included. Other
+  servers on `127.0.0.1` count as another site (`same-site`: ports aren't
+  part of a "site"). This is a second line of defense behind the header rule,
+  and it is also what stops another site from making the hub start tracking a
+  PR of its choosing with an `<img>` pointed at a PR page (visiting a PR's
+  page is enough to make the hub track it). It has two limits. A link to a
+  hub page on some other web page won't work: the hub refuses it and says to
+  open the address directly. And browsers only send the header to `127.0.0.1`
+  and `localhost` (or over https), so on another bind address, such as a
+  Tailscale IP, this check does nothing: there, another site can still make
+  the hub start polling a PR, read-only, though it can't see the result or
+  change anything.
+
+None of this is authentication. Anything that can connect to an address the
+hub is bound to and send its own headers (another program on your machine,
+another machine on a network you've bound the hub to) can use the hub, so
+only bind addresses on networks you trust.
+
 ## Web UI Browser Tests
 
 The web UI (`src/web/`) has a browser-driven test suite in `src/web/browser_tests.rs` that drives a real headless Chrome via the `headless_chrome` crate — some bugs (like keyboard-event handling) only show up in an actual browser, not in Rust unit tests. They run as part of the regular `cargo test`, no separate command needed; the first run downloads and caches a pinned Chromium build (via the `fetch` Cargo feature), so no system Chrome install is required, and each run after that takes ~20-30s longer than a Chrome-free test run since it launches a real browser several times.

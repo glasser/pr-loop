@@ -250,7 +250,8 @@ $('refresh').addEventListener('click', async () => {
   show('notice', '');
   try {
     // The header marks this as coming from a pr-loop page: another site can
-    // make a browser POST here, but not with a custom header.
+    // make a browser POST here, but not with a custom header. The hub
+    // requires it on every POST.
     const r = await fetch('/api/inbox/refresh', { method: 'POST', headers: { 'X-Pr-Loop': '1' } });
     // 502: the check ran and failed; the reason arrives with the list.
     if (r.status === 504) notice = '⚠ The refresh timed out; the hub may still be working on it.';

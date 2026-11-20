@@ -914,6 +914,13 @@ const html = htm.bind(h);
 // the running backend — see ReloadPill.
 const SERVER_INSTANCE_ID = "__PR_LOOP_SERVER_INSTANCE_ID__";
 
+// Every request that changes anything (POST, DELETE) goes through here. The
+// hub refuses those without the X-Pr-Loop header: another site can make a
+// browser POST to the hub, but not with a custom header (see hub_guard.rs).
+function hubSend(url, init) {
+  return fetch(url, { ...init, headers: { ...(init.headers || {}), 'X-Pr-Loop': '1' } });
+}
+
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
 md.use(markdownItEmoji);
 const origFence = md.renderer.rules.fence || ((t, i, o, e, s) => s.renderToken(t, i, o));
@@ -1091,7 +1098,7 @@ function Thread({ thread, onPoke }) {
     // fresh state. If resolve fails, we uncollapse below.
     setCollapsed(true);
     try {
-      const res = await fetch(`api/threads/${encodeURIComponent(thread.id)}/resolve`, { method: 'POST' });
+      const res = await hubSend(`api/threads/${encodeURIComponent(thread.id)}/resolve`, { method: 'POST' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       onPoke();
     } catch (e) {
@@ -1106,7 +1113,7 @@ function Thread({ thread, onPoke }) {
     if (!body) return;
     setPosting(true);
     try {
-      const res = await fetch(`api/threads/${encodeURIComponent(thread.id)}/reply`, {
+      const res = await hubSend(`api/threads/${encodeURIComponent(thread.id)}/reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ body })
@@ -1264,7 +1271,7 @@ function RestartPill() {
   const onClick = async () => {
     if (clicked) return;
     setClicked(true);
-    try { await fetch('api/restart', { method: 'POST' }); } catch (_) {}
+    try { await hubSend('api/restart', { method: 'POST' }); } catch (_) {}
     // The server re-execs, so the /api/state poll will error for a second;
     // the existing connection-lost banner handles the gap.
   };
@@ -1300,7 +1307,7 @@ function SyncNowButton({ lastFetchedAt }) {
     if (syncing) return;
     setSyncing(true);
     startedAt.current = lastFetchedAt;
-    try { await fetch('api/poke', { method: 'POST' }); } catch (_) {}
+    try { await hubSend('api/poke', { method: 'POST' }); } catch (_) {}
   };
   useEffect(() => {
     if (syncing && lastFetchedAt !== startedAt.current) setSyncing(false);
@@ -1515,7 +1522,7 @@ function Commit({ commit, isNew, onDismiss, onPoke, onOrphanedEdit }) {
     if (!message) return;
     setPosting(true);
     try {
-      const res = await fetch(`api/commits/${encodeURIComponent(commit.sha)}/reword`, {
+      const res = await hubSend(`api/commits/${encodeURIComponent(commit.sha)}/reword`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message })
@@ -1533,7 +1540,7 @@ function Commit({ commit, isNew, onDismiss, onPoke, onOrphanedEdit }) {
   async function cancelPending() {
     setCancelling(true);
     try {
-      const res = await fetch(`api/commits/${encodeURIComponent(commit.sha)}/reword`, { method: 'DELETE' });
+      const res = await hubSend(`api/commits/${encodeURIComponent(commit.sha)}/reword`, { method: 'DELETE' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       onPoke();
     } catch (e) {
@@ -1673,7 +1680,7 @@ function CleanThreadsPrompt({ count, onCleaned }) {
   async function doClean() {
     setCleaning(true);
     try {
-      const res = await fetch('api/clean-threads', { method: 'POST' });
+      const res = await hubSend('api/clean-threads', { method: 'POST' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       onCleaned();
     } catch (e) {

@@ -25,6 +25,12 @@ pub struct Config {
 pub struct HubConfig {
     pub bind: Option<Vec<String>>,
     pub port: Option<u16>,
+    /// Extra names (or addresses) the hub answers to, besides the loopback
+    /// names and the `bind` addresses: a request whose `Host` isn't one of
+    /// those is refused (see `crate::hub_guard`). Needed when you reach the
+    /// hub by a DNS name, or bind a wildcard address. Without a port (the
+    /// hub's is assumed), or as `name:port` for exactly that.
+    pub allowed_hosts: Option<Vec<String>>,
 }
 
 pub const DEFAULT_INBOX_PARTICIPATION_DAYS: u64 = 30;
@@ -65,6 +71,9 @@ impl Config {
     /// Addresses the hub should bind on (after applying defaults).
     pub fn hub_binds(&self) -> Vec<String> {
         bind_or_default(self.hub.bind.as_ref())
+    }
+    pub fn hub_allowed_hosts(&self) -> Vec<String> {
+        self.hub.allowed_hosts.clone().unwrap_or_default()
     }
     /// Port the hub should bind on (after applying defaults).
     pub fn hub_port(&self) -> u16 {
@@ -146,6 +155,13 @@ port = 12345
             vec!["127.0.0.1".to_string(), "100.64.1.2".to_string()]
         );
         assert_eq!(c.hub_port(), 12345);
+    }
+
+    #[test]
+    fn hub_allowed_hosts() {
+        assert!(parse("[hub]\nport = 1\n").hub_allowed_hosts().is_empty());
+        let c = parse("[hub]\nallowed_hosts = [\"myhost.example\", \"192.168.1.5\"]\n");
+        assert_eq!(c.hub_allowed_hosts(), vec!["myhost.example".to_string(), "192.168.1.5".to_string()]);
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod gh_actions;
 mod git;
 mod github;
 mod hub;
+mod hub_guard;
 mod inbox;
 mod loops;
 #[cfg(test)]

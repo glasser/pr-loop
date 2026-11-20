@@ -300,6 +300,13 @@ impl Shared {
         was_poked
     }
 
+    /// Whether a poke is waiting for the poll thread (which, in tests that
+    /// ask, doesn't exist).
+    #[cfg(test)]
+    pub(crate) fn has_pending_poke(&self) -> bool {
+        *self.trigger.0.lock().unwrap()
+    }
+
     /// Tell this tracker's poll thread to exit at its next check (within
     /// `GIT_CHECK_INTERVAL`). Called by the hub's reaper when the tracker
     /// goes stale or merged.
