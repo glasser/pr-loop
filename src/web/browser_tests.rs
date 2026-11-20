@@ -895,3 +895,410 @@ fn orphaned_reword_draft_is_preserved_when_its_commit_disappears() {
         "the user's draft text must survive the commit disappearing out from under them"
     );
 }
+
+// -- The hub's shared nav strip and its /inbox page ---------------------------
+//
+// These go through `hub::handle` (via `hub::serve_test_hub`), since the nav's
+// counts and the inbox come from hub-level routes, not from a PR's tracker.
+// The inbox is a cache file the test writes, or a poller on the fake GitHub;
+// all of it is made up.
+
+/// Polls `expr` (JavaScript) in the page until it's true.
+fn wait_for_js(tab: &Tab, expr: &str) {
+    let mut last = None;
+    for _ in 0..100 {
+        match tab.evaluate(expr, false) {
+            Ok(r) if r.value == Some(serde_json::Value::Bool(true)) => return,
+            other => last = Some(format!("{:?}", other.map(|r| r.value))),
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("never became true: {expr} (last: {last:?})");
+}
+
+fn js_string(tab: &Tab, expr: &str) -> String {
+    match tab.evaluate(expr, false).expect("evaluate").value {
+        Some(serde_json::Value::String(s)) => s,
+        other => panic!("{expr} gave {other:?}, not a string"),
+    }
+}
+
+fn js_json(tab: &Tab, expr: &str) -> serde_json::Value {
+    serde_json::from_str(&js_string(tab, &format!("JSON.stringify({expr})"))).expect("JSON")
+}
+
+fn nav_text(tab: &Tab, id: &str) -> String {
+    js_string(tab, &format!("document.getElementById('{id}').textContent"))
+}
+
+fn inbox_thread(id: &str, number: &str, title: &str, reason: &str, updated_at: String) -> crate::inbox::Thread {
+    let url = format!("https://github.com/acme/widgets/pull/{number}");
+    crate::inbox::Thread {
+        id: id.into(),
+        reason: reason.into(),
+        unread: false,
+        updated_at,
+        last_read_at: None,
+        repo: "acme/widgets".into(),
+        number: number.into(),
+        title: title.into(),
+        kind: "PullRequest".into(),
+        repo_id: "777".into(),
+        page: url.clone(),
+        anchor: String::new(),
+        url,
+        notified: None,
+        activity: None,
+        last: Some(crate::inbox::Last { who: "alice".into(), what: "commented".into(), body: "words from alice".into() }),
+        last_key: None,
+        referrer: None,
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// Three threads (one with markup for a title and for a comment, one whose
+/// link isn't a GitHub page) and one review request.
+fn sample_inbox() -> crate::inbox::Cache {
+    let now = unix_now();
+    let iso = crate::inbox::rules::iso;
+    let mut hostile = inbox_thread(
+        "2",
+        "43",
+        r#"<img src=x onerror="window.__pwned = 1"> & <b>bold</b>"#,
+        "author",
+        iso(now - 2 * 3600),
+    );
+    hostile.last = Some(crate::inbox::Last {
+        who: "mallory".into(),
+        what: "reviewed".into(),
+        body: "<script>window.__pwned = 2</script>".into(),
+    });
+    let mut unlinked = inbox_thread("3", "44", "No link for this one", "state_change", iso(now - 3 * 86400));
+    unlinked.url = "javascript:window.__pwned=3".into();
+    unlinked.last = Some(crate::inbox::Last { who: "bob".into(), what: "merged".into(), body: String::new() });
+    crate::inbox::Cache {
+        fetched_at: now - 30,
+        threads: vec![inbox_thread("1", "42", "Add a frobnicator", "mention", iso(now - 300)), hostile, unlinked],
+        hidden: vec![inbox_thread("9", "99", "Hidden thing", "mention", iso(now))],
+        reviews: vec![crate::inbox::Review {
+            repo: "acme/gadgets".into(),
+            number: 8,
+            title: "Please <i>look</i>".into(),
+            author: "carol".into(),
+            updated_at: iso(now - 5 * 3600),
+            url: "https://github.com/acme/gadgets/pull/8".into(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn write_inbox_cache(tag: &str, cache: &crate::inbox::Cache) -> PathBuf {
+    let path = crate::inbox::testutil::tempdir(tag).join("inbox.json");
+    std::fs::write(&path, serde_json::to_string(cache).unwrap()).unwrap();
+    path
+}
+
+/// A hub with no PRs whose inbox is this cache file (nothing polls).
+fn hub_with_inbox_cache(path: Option<PathBuf>) -> String {
+    let port = crate::hub::serve_test_hub(Vec::new(), None, path, Duration::from_secs(5));
+    format!("http://127.0.0.1:{port}")
+}
+
+#[test]
+fn inbox_page_lists_threads_and_review_requests_as_text() {
+    let base = hub_with_inbox_cache(Some(write_inbox_cache("browser-inbox", &sample_inbox())));
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .thread");
+
+    let rows = js_json(
+        &tab,
+        "[...document.querySelectorAll('#threads .thread')].map(r => ({
+            tag: r.tagName, href: r.getAttribute('href'), target: r.getAttribute('target'), rel: r.getAttribute('rel'),
+            title: r.querySelector('.title').textContent,
+            last: r.querySelector('.last').textContent,
+            meta: r.querySelector('.meta').textContent,
+        }))",
+    );
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            {"tag": "A", "href": "https://github.com/acme/widgets/pull/42", "target": "_blank", "rel": "noopener noreferrer",
+             "title": "Add a frobnicator", "last": "alice commented: words from alice",
+             "meta": "acme/widgets#42 · mentioned · 5m"},
+            {"tag": "A", "href": "https://github.com/acme/widgets/pull/43", "target": "_blank", "rel": "noopener noreferrer",
+             "title": r#"<img src=x onerror="window.__pwned = 1"> & <b>bold</b>"#,
+             "last": "mallory reviewed: <script>window.__pwned = 2</script>",
+             "meta": "acme/widgets#43 · yours · 2h"},
+            // not a GitHub URL: shown, but not a link
+            {"tag": "DIV", "href": null, "target": null, "rel": null,
+             "title": "No link for this one", "last": "bob merged",
+             "meta": "acme/widgets#44 · merged/closed · 3d"},
+        ])
+    );
+    let reviews = js_json(
+        &tab,
+        "[...document.querySelectorAll('#reviews .review')].map(r => [r.getAttribute('href'),
+            r.querySelector('.title').textContent, r.querySelector('.meta').textContent])",
+    );
+    assert_eq!(
+        reviews,
+        serde_json::json!([["https://github.com/acme/gadgets/pull/8", "Please <i>look</i>", "acme/gadgets#8 · carol · 5h"]])
+    );
+
+    // Nothing from the inbox became markup or ran.
+    let injected = js_json(
+        &tab,
+        "[document.querySelectorAll('main img, main b, main i, main script').length, typeof window.__pwned]",
+    );
+    assert_eq!(injected, serde_json::json!([0, "undefined"]));
+
+    // The counts, here and in the nav strip; hidden threads aren't anywhere.
+    assert_eq!(js_string(&tab, "document.querySelector('h1').textContent"), "Inbox 3");
+    assert_eq!(js_string(&tab, "document.querySelector('h2').textContent"), "Review requests 1");
+    assert!(js_string(&tab, "document.getElementById('as-of').textContent").starts_with("as of "));
+    assert!(!js_string(&tab, "document.body.textContent").contains("Hidden thing"));
+    wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 3 · 1 rev'");
+    assert_eq!(nav_text(&tab, "hub-nav-prs"), "PRs 0");
+    assert_eq!(
+        js_json(&tab, "[...document.querySelectorAll('#hub-nav a.current')].map(a => a.id)"),
+        serde_json::json!(["hub-nav-inbox"])
+    );
+    assert_eq!(js_string(&tab, "document.title"), "Inbox 3 · 1 rev · pr-loop hub");
+    // no "new"/unread marking of any kind
+    assert!(!js_string(&tab, "document.querySelector('main').textContent").to_lowercase().contains("unread"));
+}
+
+#[test]
+fn inbox_page_states_empty_failing_and_not_enabled() {
+    let browser = Browser::default().expect("launch/fetch Chromium");
+
+    // Empty, and then the page notices the cache change on its own.
+    let empty = crate::inbox::Cache { fetched_at: unix_now(), ..Default::default() };
+    let path = write_inbox_cache("browser-inbox-empty", &empty);
+    let base = hub_with_inbox_cache(Some(path.clone()));
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .empty");
+    wait_for_js(&tab, "document.querySelector('#threads .empty').textContent === 'Nothing here.'");
+    assert_eq!(js_string(&tab, "document.querySelector('h2').textContent"), "Review requests 0");
+    assert_eq!(
+        js_json(&tab, "['open-all', 'refresh', 'error'].map(id => document.getElementById(id).hidden)"),
+        serde_json::json!([true, false, true])
+    );
+    // no review requests: no "rev" part
+    wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 0'");
+
+    // A failing poll: the reason, above the last good list.
+    std::fs::write(crate::inbox::error_path(&path), "2026-03-01T12:01:00Z reviews: HTTP 502 <b>synthetic</b>\n").unwrap();
+    std::fs::write(&path, serde_json::to_string(&sample_inbox()).unwrap()).unwrap();
+    wait_for_js(&tab, "document.querySelectorAll('#threads .thread').length === 3");
+    assert_eq!(
+        js_string(&tab, "document.getElementById('error').textContent"),
+        "⚠ 2026-03-01T12:01:00Z reviews: HTTP 502 <b>synthetic</b>"
+    );
+    assert_eq!(js_json(&tab, "document.getElementById('error').hidden"), serde_json::json!(false));
+    wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 3 · 1 rev ⚠'");
+    tab.close(false).ok();
+
+    // Enabled, but nothing polled yet and the poller can't run.
+    let dir = crate::inbox::testutil::tempdir("browser-inbox-unpolled");
+    std::fs::write(crate::inbox::error_path(&dir.join("inbox.json")), "no GitHub token\n").unwrap();
+    let base = hub_with_inbox_cache(Some(dir.join("inbox.json")));
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .empty");
+    wait_for_js(&tab, "document.querySelector('#threads .empty').textContent === 'No inbox yet.'");
+    assert_eq!(js_string(&tab, "document.getElementById('error').textContent"), "⚠ no GitHub token");
+    assert_eq!(js_json(&tab, "document.getElementById('reviews-section').hidden"), serde_json::json!(true));
+    tab.close(false).ok();
+
+    // Not enabled: the page says how to turn it on, and the nav has no link.
+    let base = hub_with_inbox_cache(None);
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .empty");
+    wait_for_js(&tab, "document.querySelector('#threads .empty').textContent.includes('isn’t keeping an inbox')");
+    assert!(js_string(&tab, "document.querySelector('#threads .empty').textContent").contains("enabled = true under [inbox]"));
+    assert_eq!(
+        js_json(&tab, "['open-all', 'refresh', 'reviews-section'].map(id => document.getElementById(id).hidden)"),
+        serde_json::json!([true, true, true])
+    );
+    wait_for_js(&tab, "document.getElementById('hub-nav-prs').textContent === 'PRs 0'");
+    assert_eq!(js_json(&tab, "document.getElementById('hub-nav-inbox').hidden"), serde_json::json!(true));
+}
+
+#[test]
+fn nav_strip_shows_counts_on_root_and_pr_pages() {
+    let tracker = idle_tracker_for_test("acme", "widgets", 1);
+    *tracker.state.lock().unwrap() = State {
+        pr: Some(PrDto {
+            owner: "acme".to_string(),
+            repo: "widgets".to_string(),
+            pr_number: 1,
+            title: Some("Test PR".to_string()),
+            url: None,
+            state: "open",
+            is_draft: false,
+            is_in_merge_queue: false,
+        }),
+        last_fetched_at: Some("2024-01-01T00:00:00Z".to_string()),
+        ..Default::default()
+    };
+    let path = write_inbox_cache("browser-nav", &sample_inbox());
+    let port = crate::hub::serve_test_hub(vec![tracker], None, Some(path.clone()), Duration::from_secs(5));
+    let base = format!("http://127.0.0.1:{port}");
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let links = "[...document.querySelectorAll('#hub-nav a')].map(a => [a.getAttribute('href'), a.textContent, a.className])";
+
+    // The root page (chooser variant).
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/"), ".peer");
+    wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 3 · 1 rev'");
+    assert_eq!(js_json(&tab, links), serde_json::json!([["/", "PRs 1", "current"], ["/inbox", "Inbox 3 · 1 rev", ""]]));
+    assert!(tab.find_element("#restart").is_ok(), "the root page keeps its restart button");
+    tab.close(false).ok();
+
+    // A PR page: the strip sits above the page's own header, which is intact.
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/pr/acme/widgets/1/"), ".pr-status");
+    wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 3 · 1 rev'");
+    assert_eq!(js_json(&tab, links), serde_json::json!([["/", "PRs 1", ""], ["/inbox", "Inbox 3 · 1 rev", ""]]));
+    assert!(js_string(&tab, "document.querySelector('#header h1').textContent").contains("acme/widgets #1"));
+    assert!(tab.find_element("#header .sync-btn").is_ok(), "the PR header keeps its sync button");
+    assert_eq!(
+        js_json(
+            &tab,
+            "document.getElementById('hub-nav').getBoundingClientRect().bottom
+               <= document.getElementById('header').getBoundingClientRect().top"
+        ),
+        serde_json::json!(true)
+    );
+
+    // The counts follow the inbox without a reload.
+    let mut fewer = sample_inbox();
+    fewer.threads.truncate(1);
+    fewer.reviews.clear();
+    std::fs::write(&path, serde_json::to_string(&fewer).unwrap()).unwrap();
+    wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 1'");
+    tab.close(false).ok();
+
+    // The root page with no PRs (none variant), on a hub without an inbox.
+    let base = hub_with_inbox_cache(None);
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/"), "#hub-nav");
+    wait_for_js(&tab, "document.getElementById('hub-nav-prs').textContent === 'PRs 0'");
+    assert_eq!(js_json(&tab, "document.getElementById('hub-nav-inbox').hidden"), serde_json::json!(true));
+    assert!(js_string(&tab, "document.querySelector('h1').textContent").contains("No recently-active PRs"));
+}
+
+/// Headless Chrome can't show whether real tabs would open, so `window.open`
+/// is replaced with a recorder: what matters is that every thread link (and
+/// only those) is opened synchronously from the one click, and that a browser
+/// refusing some of them is reported.
+#[test]
+fn open_all_opens_every_thread_link_in_one_click() {
+    let base = hub_with_inbox_cache(Some(write_inbox_cache("browser-open-all", &sample_inbox())));
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .thread");
+
+    tab.evaluate(
+        "window.__opened = []; window.__allow = true;
+         window.open = (url, target) => { window.__opened.push([url, target, window.__inClick === true]);
+                                          return window.__allow ? {} : null; };
+         document.getElementById('open-all').addEventListener('click', () => { window.__inClick = true; }, true);
+         document.getElementById('open-all').addEventListener('click', () => { window.__inClick = false; });",
+        false,
+    )
+    .expect("stub window.open");
+    tab.find_element("#open-all").expect("open all").click().expect("click");
+    wait_for_js(&tab, "window.__opened.length > 0");
+    // the two GitHub links (not the javascript: one, not the review request),
+    // each opened before the click handler returned
+    assert_eq!(
+        js_json(&tab, "window.__opened"),
+        serde_json::json!([
+            ["https://github.com/acme/widgets/pull/42", "_blank", true],
+            ["https://github.com/acme/widgets/pull/43", "_blank", true],
+        ])
+    );
+    assert_eq!(js_json(&tab, "document.getElementById('notice').hidden"), serde_json::json!(true));
+
+    // A pop-up blocker: say what happened.
+    tab.evaluate("window.__opened = []; window.__allow = false;", false).expect("evaluate");
+    tab.find_element("#open-all").expect("open all").click().expect("click");
+    wait_for_js(&tab, "!document.getElementById('notice').hidden");
+    assert_eq!(
+        js_string(&tab, "document.getElementById('notice').textContent"),
+        "⚠ Your browser blocked 2 of 2 tabs. Allow pop-ups for this page, then try again."
+    );
+}
+
+/// The refresh button has the hub poll (here, a real poller thread on the
+/// fake GitHub) and then draws what it found.
+#[test]
+fn refresh_button_polls_and_shows_the_result() {
+    let dir = crate::inbox::testutil::tempdir("browser-refresh");
+    let settings = crate::inbox::poller::Settings {
+        bots: crate::inbox::rules::BotRules::new(&[], None).unwrap(),
+        participation_days: 30,
+        cache_path: dir.join("inbox.json"),
+    };
+    // GitHub is failing when the hub starts, so there's no inbox yet (and no
+    // recent good poll for a refresh to be satisfied with).
+    let github = Arc::new(crate::inbox::client::fake::FakeInboxClient::new());
+    github.with(|s| s.failing.insert("reviews".into()));
+    let handle = Arc::new(crate::inbox::poller::RefreshHandle::default());
+    {
+        let handle = Arc::clone(&handle);
+        let github = Arc::clone(&github);
+        thread::spawn(move || crate::inbox::poller::run(github, settings, handle));
+    }
+    let port = crate::hub::serve_test_hub(Vec::new(), Some(handle), Some(dir.join("inbox.json")), Duration::from_secs(30));
+    let base = format!("http://127.0.0.1:{port}");
+
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .empty");
+    wait_for_js(&tab, "document.getElementById('error').textContent.includes('reviews: HTTP 502 synthetic failure')");
+    assert_eq!(js_string(&tab, "document.querySelector('#threads .empty').textContent"), "No inbox yet.");
+
+    // GitHub recovers, with a review request waiting.
+    github.with(|s| {
+        s.failing.clear();
+        s.reviews.push(serde_json::json!({
+            "number": 8, "title": "Please look", "url": "https://github.com/acme/widgets/pull/8",
+            "updatedAt": crate::inbox::rules::iso(unix_now() - 7200), "author": {"login": "alice"},
+            "repository": {"nameWithOwner": "acme/widgets"},
+            "reviewRequests": {"nodes": [{"asCodeOwner": false, "requestedReviewer": {"login": "me"}}]}
+        }));
+    });
+    // Watch the button while the refresh is in flight.
+    tab.evaluate(
+        "window.__labels = [];
+         new MutationObserver(() => {
+           const b = document.getElementById('refresh');
+           window.__labels.push(`${b.textContent}/${b.disabled}`);
+         }).observe(document.getElementById('refresh'), { attributes: true, childList: true, characterData: true, subtree: true });",
+        false,
+    )
+    .expect("observe");
+    tab.find_element("#refresh").expect("refresh").click().expect("click");
+
+    wait_for_js(&tab, "document.querySelectorAll('#reviews .review').length === 1");
+    assert_eq!(
+        js_string(&tab, "document.querySelector('#reviews .review').textContent"),
+        "Please lookacme/widgets#8 · alice · 2h"
+    );
+    assert_eq!(js_string(&tab, "document.querySelector('#threads .empty').textContent"), "Nothing here.");
+    assert_eq!(js_json(&tab, "document.getElementById('error').hidden"), serde_json::json!(true));
+    wait_for_js(&tab, "document.getElementById('refresh').textContent === 'refresh' && !document.getElementById('refresh').disabled");
+    let labels = js_json(&tab, "window.__labels");
+    assert!(
+        labels.as_array().unwrap().contains(&serde_json::json!("refreshing…/true")),
+        "the button should show progress while the hub polls: {labels}"
+    );
+    assert_eq!(js_json(&tab, "document.getElementById('notice').hidden"), serde_json::json!(true));
+    wait_for_js(&tab, "document.getElementById('hub-nav-inbox').textContent === 'Inbox 0 · 1 rev'");
+}

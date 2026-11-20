@@ -1,8 +1,9 @@
 // A filtered view of your GitHub notifications ("the inbox") plus the PRs
 // that personally request your review, kept in a JSON cache file by a poller
 // thread inside `pr-loop hub` (see `poller.rs`). The cache is read by
-// `pr-loop inbox`, `pr-loop statusline`, and the gh-inbox Claude Code plugin
-// (`plugins/gh-inbox/`). Nothing here ever writes to GitHub.
+// `pr-loop inbox`, `pr-loop statusline`, the hub's `/inbox` page, and the
+// gh-inbox Claude Code plugin (`plugins/gh-inbox/`). Nothing here ever writes
+// to GitHub.
 //
 //   client.rs    the GitHub calls, behind a trait (real: reqwest; tests: fake)
 //   rules.rs     pure functions: what's in the inbox, what counts as news
@@ -11,8 +12,9 @@
 //   view.rs      rendering the cache: status line segment and `pr-loop inbox`
 //
 // The inbox contents are private (titles of private repos, comment
-// snippets): they live only in the 0600 cache file and are never served over
-// the hub's HTTP port.
+// snippets): they live in the 0600 cache file, and the hub serves them only
+// to this machine (loopback peers), never beyond it, even when it is also
+// bound to other addresses for the PR pages. See `hub::is_this_machine`.
 
 pub mod client;
 pub mod poller;

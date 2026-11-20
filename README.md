@@ -9,7 +9,7 @@ A CLI tool to help Claude Code manage PR workflows. It monitors PRs for review c
 - **Review Thread Management**: Reply to review comments with Claude-marked messages
 - **CI Failure Investigation**: Fetches CircleCI logs for failed checks
 - **Status Tracking**: Maintains a status block in the PR description showing iteration progress
-- **GitHub Inbox** (optional): Keeps a filtered view of your GitHub notifications for the status line and a Claude Code side pane
+- **GitHub Inbox** (optional): Keeps a filtered view of your GitHub notifications for a page in the hub, the status line and a Claude Code side pane
 
 ## Installation
 
@@ -116,6 +116,15 @@ closing. After that it comes back only when a person does something new.
 
 **Where it shows up.**
 
+- The hub's inbox page, <http://127.0.0.1:10099/inbox>, lists each thread
+  (title, who last did what, repo and number, why it's there, how long ago)
+  and then the review requests. Each one opens on GitHub in a new tab, and
+  "open all" opens every thread at once; if your browser stops all but the
+  first, allow pop-ups for the page. The page follows the list as it changes,
+  and "refresh" has the hub check GitHub right now. Every hub page has a
+  strip across the top linking the PR list and the inbox, with counts like
+  `Inbox 5 · 3 rev`. The inbox page and those counts are only shown to a
+  browser on the hub's own machine (see below).
 - `pr-loop inbox` prints the list, and `pr-loop inbox --json` prints it as
   JSON for other programs (`pr-loop inbox --help` gives the shape).
   `pr-loop inbox refresh` asks the hub to check GitHub right now and waits
@@ -143,11 +152,21 @@ rate limit, followed by one request per listed thread to see whether you've
 marked it Done. Every 15 minutes it pages through the whole
 notifications list. The result goes to a JSON file readable only by you
 (`~/.cache/claude-statusline/gh-inbox.json` by default), since it holds titles
-and comment snippets from private repos. The hub never serves the list over
-HTTP. Its one inbox endpoint, `POST /api/inbox/refresh`, accepts requests only
-from the same machine and answers with a status and nothing else. If a poll
-fails, the previous list stays and the reason goes to `gh-inbox-error` beside
-the cache.
+and comment snippets from private repos. If a poll fails, the previous list
+stays and the reason goes to `gh-inbox-error` beside the cache.
+
+**Only this machine sees it.** The hub serves the inbox (the `/inbox` page,
+`GET /api/inbox`, which returns the same JSON as `pr-loop inbox --json`, and
+`POST /api/inbox/refresh`) only to requests from the machine it runs on
+(`127.0.0.1` or `::1`). That holds even if you've added other addresses to
+`[hub] bind`, such as a Tailscale IP so you can reach PR pages from your
+phone. PR pages are served on every address the hub listens on. The inbox
+isn't, because it holds your private GitHub notifications across every repo
+you can see, not one PR you chose to work on. A request from anywhere else
+gets a `403` with that explanation instead of the list, and the strip at the
+top of the page shows such a browser a plain "Inbox" link with no counts.
+The check is on the address the request comes from, so a proxy on the same
+machine that forwards outside requests to the hub would defeat it.
 
 Links open the PR with GitHub's notification bar (the one with the Done
 button) by adding a `notification_referrer_id` parameter. That parameter is

@@ -72,7 +72,8 @@ fn reason_label(reason: &str) -> &'static str {
     }
 }
 
-/// `pr-loop inbox --json`: the inbox as other programs get it. A deliberate
+/// `pr-loop inbox --json`, and the hub's `GET /api/inbox` (which its `/inbox`
+/// page draws): the inbox as other programs get it. A deliberate
 /// subset of the cache file, so the cache's bookkeeping (hidden threads,
 /// notification windows, activity times, keys) can change without breaking
 /// readers. Add fields freely; don't rename or remove them.

@@ -33,6 +33,11 @@ const INDEX_HTML: &str = include_str!("index.html");
 
 /// Substituted with the serving process's `server_instance_id` when `/` is
 /// requested — see `RequestContext::server_instance_id`.
+/// The strip at the top of every hub page (root, inbox, and each PR page):
+/// links to the PR list and the inbox, with counts it polls from the hub's
+/// `/api/nav`. Pages mark where it goes with `HUB_NAV_PLACEHOLDER`.
+pub const HUB_NAV: &str = include_str!("hub_nav.html");
+pub const HUB_NAV_PLACEHOLDER: &str = "<!--__PR_LOOP_HUB_NAV__-->";
 const SERVER_INSTANCE_ID_PLACEHOLDER: &str = "__PR_LOOP_SERVER_INSTANCE_ID__";
 
 // Browser JS/CSS deps, vendored (see scripts/update-web-vendor.sh) rather
@@ -322,6 +327,22 @@ pub struct RequestContext<'a> {
     pub server_instance_id: &'a str,
 }
 
+/// A tracker with no poll thread and nothing fetched, for tests.
+#[cfg(test)]
+pub(crate) fn idle_tracker_for_test(owner: &str, repo: &str, pr_number: u64) -> Arc<Shared> {
+    Arc::new(Shared {
+        pr_context: PrContext { owner: owner.to_string(), repo: repo.to_string(), pr_number },
+        state: Mutex::new(State::default()),
+        trigger: (Mutex::new(false), Condvar::new()),
+        checkout_path: Mutex::new(PathBuf::from("/tmp")),
+        claude_pid: Mutex::new(None),
+        last_seen: Mutex::new(Instant::now()),
+        merged: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+        loops_dir: None,
+    })
+}
+
 /// Create a tracker for `pr_context` and spawn its background poll thread.
 /// Returns the shared handle for the hub to store in its tracker map and
 /// route requests into.
@@ -417,8 +438,9 @@ pub fn handle_request(
             // Stamp the served page with this process's instance id so the
             // client can later notice (via /api/state) that it's talking to
             // a different (restarted) process than the one that served it.
-            let body =
-                INDEX_HTML.replace(SERVER_INSTANCE_ID_PLACEHOLDER, ctx.server_instance_id);
+            let body = INDEX_HTML
+                .replace(HUB_NAV_PLACEHOLDER, HUB_NAV)
+                .replace(SERVER_INSTANCE_ID_PLACEHOLDER, ctx.server_instance_id);
             build_response(body, "text/html; charset=utf-8", 200)
         }
         (&Method::Get, "/vendor/preact.mjs") => {

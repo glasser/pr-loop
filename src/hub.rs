@@ -23,10 +23,16 @@
 //   - `/pr/<owner>/<repo>/<pr>/<rest>` is served in-process by that PR's
 //     tracker.
 //
-//   - `POST /api/inbox/refresh` (this machine only) asks the GitHub inbox
-//     poller, a thread the hub runs when `[inbox]` is enabled in config, to
-//     poll now. That poller is otherwise independent of everything above;
-//     see `crate::inbox`. The inbox itself is never served here.
+//   - `/inbox` is a page showing the GitHub inbox: the list kept by the
+//     inbox poller, a thread the hub runs when `[inbox]` is enabled in config
+//     and which is otherwise independent of everything above (see
+//     `crate::inbox`). The page draws what `GET /api/inbox` returns, and its
+//     refresh button uses `POST /api/inbox/refresh`, which asks the poller to
+//     poll now. All three answer this machine only (see `is_this_machine`):
+//     the inbox is your private notifications, and unlike the PR pages it is
+//     never served beyond this machine, whatever addresses the hub binds.
+//   - `GET /api/nav` feeds the strip at the top of every page (`web::HUB_NAV`):
+//     how many PRs are tracked, and, for this machine only, the inbox counts.
 //
 // Use one stable URL (http://127.0.0.1:10099/) as your bookmark and never
 // chase per-PR processes or ports. With a Tailscale bind address added in
@@ -78,6 +84,8 @@ pub fn run(binds: &[String], port: u16, cfg: &crate::config::Config) -> Result<(
         update_available: Arc::new(AtomicBool::new(false)),
         server_instance_id: new_server_instance_id(),
         inbox: start_inbox(cfg),
+        inbox_cache: if cfg.inbox_enabled() { crate::inbox::cache_path(cfg) } else { None },
+        inbox_refresh_wait: INBOX_REFRESH_WAIT,
     });
 
     // Watch our own binary for rebuilds. Canonicalize so we follow symlinks
@@ -147,6 +155,11 @@ struct HubShared {
     server_instance_id: String,
     /// The inbox poller's doorbell, when `[inbox]` is enabled.
     inbox: Option<Arc<RefreshHandle>>,
+    /// The inbox cache file, when `[inbox]` is enabled (even if the poller
+    /// couldn't start: its error file sits beside this path).
+    inbox_cache: Option<PathBuf>,
+    /// How long a refresh request may wait for the poll to finish.
+    inbox_refresh_wait: Duration,
 }
 
 /// Starts the GitHub inbox poller thread (see `crate::inbox`) if the config
@@ -188,30 +201,71 @@ const INBOX_REFRESH_WAIT: Duration = Duration::from_secs(90);
 /// How long `pr-loop inbox refresh` waits for the hub's answer.
 pub const INBOX_REFRESH_CLIENT_TIMEOUT: Duration = Duration::from_secs(100);
 
-/// Whether a request to `/api/inbox/refresh` may trigger a poll; if not, the
-/// status and body to refuse it with.
+/// Whether a request came from this machine (a loopback peer).
 ///
-/// The hub may be bound to non-loopback addresses (a Tailscale IP, say), so
-/// this endpoint only listens to this machine. And note what it doesn't do:
-/// it never returns anything from the inbox, only whether the poll worked.
-/// The inbox's contents are not served over HTTP at all.
+/// The hub may also be bound to other addresses (a Tailscale IP, say, so the
+/// PR pages work from a phone). The inbox is different from the PR pages: it
+/// is your private GitHub notifications, across every repo you can see, so
+/// the inbox routes answer loopback peers only, whatever the hub is bound to.
+/// A peer that can't be determined is treated as not this machine.
+///
+/// (Something on this machine that forwards outside requests to the hub, a
+/// reverse proxy for instance, makes them look local. Don't put one in front
+/// of the hub if you rely on this.)
+fn is_this_machine(peer: Option<std::net::IpAddr>) -> bool {
+    peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// What a request for the inbox from another machine is told.
+const INBOX_LOCAL_ONLY: &str = "The inbox holds your private GitHub notifications, so the hub only shows it \
+to the machine it runs on, even though PR pages are served on every address the hub listens on. \
+Open the inbox in a browser on that machine instead.";
+
+/// The JSON the inbox API routes answer another machine with (status 403).
+fn inbox_local_only_json() -> String {
+    serde_json::json!({ "status": "forbidden", "error": INBOX_LOCAL_ONLY }).to_string()
+}
+
+/// The page `/inbox` answers another machine with (status 403).
+fn render_inbox_local_only_page() -> String {
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>pr-loop hub</title>
+<style>
+body {{ font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
+       max-width: 480px; margin: 0 auto; padding: 0 16px; color: #1f2328; }}
+h1 {{ font-size: 18px; margin-top: 48px; }}
+</style></head><body>
+{nav}
+<h1>The inbox is only shown on this hub's own machine</h1>
+<p id="local-only">{why}</p>
+</body></html>"#,
+        nav = web::HUB_NAV,
+        why = esc(INBOX_LOCAL_ONLY),
+    )
+}
+
+/// Whether a request to `/api/inbox/refresh` may trigger a poll; if not, the
+/// status and body to refuse it with. Like the rest of the inbox, it only
+/// listens to this machine. It answers with whether the poll worked and
+/// nothing else.
 fn inbox_refresh_gate(
     method: &Method,
     peer: Option<std::net::IpAddr>,
     has_header: bool,
     is_enabled: bool,
-) -> std::result::Result<(), (u16, &'static str)> {
-    if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
-        return Err((403, r#"{"status":"forbidden"}"#));
+) -> std::result::Result<(), (u16, String)> {
+    if !is_this_machine(peer) {
+        return Err((403, inbox_local_only_json()));
     }
     if *method != Method::Post {
-        return Err((405, r#"{"status":"method not allowed"}"#));
+        return Err((405, r#"{"status":"method not allowed"}"#.to_string()));
     }
     if !has_header {
-        return Err((403, r#"{"status":"forbidden"}"#));
+        return Err((403, r#"{"status":"forbidden"}"#.to_string()));
     }
     if !is_enabled {
-        return Err((404, r#"{"status":"disabled"}"#));
+        return Err((404, r#"{"status":"disabled"}"#.to_string()));
     }
     Ok(())
 }
@@ -224,16 +278,17 @@ fn refresh_outcome_response(outcome: RefreshOutcome) -> (u16, &'static str) {
     }
 }
 
-fn handle_inbox_refresh(request: tiny_http::Request, shared: &Arc<HubShared>, wait: Duration) -> Result<()> {
+fn handle_inbox_refresh(request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()> {
     let has_header = request
         .headers()
         .iter()
         .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case(INBOX_REFRESH_HEADER));
     let peer = request.remote_addr().map(|a| a.ip());
     if let Err((status, body)) = inbox_refresh_gate(request.method(), peer, has_header, shared.inbox.is_some()) {
-        return respond_json(request, body, status);
+        return respond_json(request, &body, status);
     }
     let Some(handle) = shared.inbox.clone() else { unreachable!("the gate checked") };
+    let wait = shared.inbox_refresh_wait;
     // The poll can take a while, and this listener handles one request at a
     // time: wait for it on a thread of its own.
     thread::spawn(move || {
@@ -241,6 +296,56 @@ fn handle_inbox_refresh(request: tiny_http::Request, shared: &Arc<HubShared>, wa
         let _ = respond_json(request, body, status);
     });
     Ok(())
+}
+
+/// `GET /api/inbox`: status and body. The body is the inbox exactly as
+/// `pr-loop inbox --json` prints it (`inbox::view::to_json`), which is what
+/// the `/inbox` page draws. Before the first successful poll there is no
+/// cache; that reads as an empty list with `fetchedAt` 0 (and the error, if
+/// polls are failing).
+fn inbox_json_response(peer: Option<std::net::IpAddr>, cache_path: Option<&Path>) -> (u16, String) {
+    if !is_this_machine(peer) {
+        return (403, inbox_local_only_json());
+    }
+    let Some(path) = cache_path else {
+        return (404, r#"{"status":"disabled"}"#.to_string());
+    };
+    let cache = crate::inbox::read_cache(path).unwrap_or_default();
+    let error = std::fs::read_to_string(crate::inbox::error_path(path)).ok();
+    (200, crate::inbox::view::to_json(&cache, error.as_deref()))
+}
+
+/// `GET /api/nav`: what the strip at the top of every page shows. `inbox` is
+/// null when the hub isn't keeping one (no link), an empty object for a
+/// viewer on another machine (a plain link: the counts are part of the inbox,
+/// and following the link explains why it isn't shown there), and the counts
+/// for this machine.
+fn nav_json(shared: &HubShared, peer: Option<std::net::IpAddr>) -> String {
+    let prs = shared.trackers.lock().unwrap().len();
+    let inbox = shared.inbox_cache.as_deref().map(|path| {
+        if !is_this_machine(peer) {
+            return serde_json::json!({});
+        }
+        let cache = crate::inbox::read_cache(path).unwrap_or_default();
+        serde_json::json!({
+            "threads": cache.threads.len(),
+            "reviews": cache.reviews.len(),
+            "error": crate::inbox::error_path(path).exists(),
+        })
+    });
+    serde_json::json!({ "prs": prs, "inbox": inbox }).to_string()
+}
+
+const INBOX_HTML: &str = include_str!("web/inbox.html");
+
+/// `GET /inbox`: status and page. The page itself holds nothing from the
+/// inbox (it fetches `/api/inbox`), but another machine gets the explanation
+/// rather than a page that can only fail.
+fn inbox_page_response(peer: Option<std::net::IpAddr>) -> (u16, String) {
+    if !is_this_machine(peer) {
+        return (403, render_inbox_local_only_page());
+    }
+    (200, INBOX_HTML.replace(web::HUB_NAV_PLACEHOLDER, web::HUB_NAV))
 }
 
 /// How a `pr-loop inbox refresh` went.
@@ -351,7 +456,23 @@ fn handle(mut request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()
     }
 
     if path == "/api/inbox/refresh" {
-        return handle_inbox_refresh(request, shared, INBOX_REFRESH_WAIT);
+        return handle_inbox_refresh(request, shared);
+    }
+    let peer = request.remote_addr().map(|a| a.ip());
+    if method == Method::Get && path == "/api/inbox" {
+        let (status, body) = inbox_json_response(peer, shared.inbox_cache.as_deref());
+        return respond_json(request, &body, status);
+    }
+    if method == Method::Get && (path == "/inbox" || path == "/inbox/") {
+        let (status, body) = inbox_page_response(peer);
+        let resp = Response::from_string(body)
+            .with_status_code(status)
+            .with_header(content_type("text/html; charset=utf-8"))
+            .with_header(no_store());
+        return request.respond(resp).map_err(|e| anyhow::anyhow!("respond: {}", e));
+    }
+    if method == Method::Get && path == "/api/nav" {
+        return respond_json(request, &nav_json(shared, peer), 200);
     }
 
     // Restart the whole hub (re-exec), e.g. after a rebuild. The same action
@@ -472,7 +593,8 @@ fn get_or_create_tracker(shared: &Arc<HubShared>, key: &PrKey, pr: &PrRoute) -> 
 fn respond_json(request: tiny_http::Request, body: &str, status: u16) -> Result<()> {
     let resp = Response::from_string(body.to_string())
         .with_status_code(status)
-        .with_header(content_type("application/json"));
+        .with_header(content_type("application/json"))
+        .with_header(no_store());
     request
         .respond(resp)
         .map_err(|e| anyhow::anyhow!("respond: {}", e))
@@ -552,6 +674,10 @@ fn content_type(v: &str) -> Header {
     Header::from_bytes(&b"Content-Type"[..], v.as_bytes()).unwrap()
 }
 
+fn no_store() -> Header {
+    Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap()
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -586,7 +712,8 @@ document.getElementById('restart').addEventListener('click', async (e) => {{
     )
 }
 
-const RESTART_CSS: &str = ".restart-row { text-align: right; margin-bottom: 12px; }
+const RESTART_CSS: &str = "#hub-nav { margin: 0 -16px 12px; }
+.restart-row { text-align: right; margin-bottom: 12px; }
 .restart { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 12px;
            border: 1px solid #d0d7de; background: #f6f8fa; color: #1f2328; cursor: pointer; }
 .restart:hover:not(:disabled) { border-color: #0969da; }
@@ -597,16 +724,18 @@ fn render_none_page(update_available: bool) -> String {
     r#"<!doctype html><html><head><meta charset="utf-8"><title>pr-loop hub</title>
 <style>
 body { font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
-       max-width: 480px; margin: 80px auto; padding: 0 16px; color: #1f2328; }
-h1 { font-size: 18px; }
+       max-width: 480px; margin: 0 auto; padding: 0 16px; color: #1f2328; }
+h1 { font-size: 18px; margin-top: 48px; }
 code { background: #f6f8fa; padding: 2px 5px; border-radius: 4px; }
 {restart_css}
 </style></head><body>
+{nav}
 {restart}
 <h1>No recently-active PRs</h1>
 <p>Run any <code>pr-loop</code> command in a PR checkout and refresh this page.</p>
 </body></html>"#
         .replace("{restart_css}", RESTART_CSS)
+        .replace("{nav}", web::HUB_NAV)
         .replace("{restart}", &restart_control(update_available))
 }
 
@@ -652,7 +781,7 @@ pub fn render_chooser_page(peers: &[PeerInfo], update_available: bool) -> String
         r#"<!doctype html><html><head><meta charset="utf-8"><title>pr-loop hub</title>
 <style>
 body {{ font: 14px -apple-system, BlinkMacSystemFont, sans-serif;
-       max-width: 560px; margin: 48px auto; padding: 0 16px; color: #1f2328; }}
+       max-width: 560px; margin: 0 auto; padding: 0 16px; color: #1f2328; }}
 h1 {{ font-size: 18px; margin-bottom: 16px; }}
 .peer {{ display: block; padding: 12px 14px; border: 1px solid #d0d7de;
          border-radius: 6px; margin-bottom: 10px; text-decoration: none; color: inherit; }}
@@ -663,11 +792,13 @@ h1 {{ font-size: 18px; margin-bottom: 16px; }}
 .attn {{ color: #cf222e; font-weight: 600; }}
 {restart_css}
 </style></head><body>
+{nav}
 {restart}
 <h1>Recently active PRs</h1>
 {cards}
 </body></html>"#,
         restart_css = RESTART_CSS,
+        nav = web::HUB_NAV,
         restart = restart_control(update_available),
     )
 }
@@ -861,6 +992,41 @@ fn render_plist(exe: &std::path::Path, log: &std::path::Path) -> String {
     )
 }
 
+/// A hub for tests: a listener on an ephemeral loopback port served by
+/// `handle`, with these trackers (none of which poll GitHub unless the test
+/// built them that way) and this inbox. Returns the port.
+#[cfg(test)]
+pub(crate) fn serve_test_hub(
+    trackers: Vec<Arc<Shared>>,
+    inbox: Option<Arc<RefreshHandle>>,
+    inbox_cache: Option<PathBuf>,
+    inbox_refresh_wait: Duration,
+) -> u16 {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let trackers = trackers
+        .into_iter()
+        .map(|t| {
+            let pr = &t.pr_context;
+            ((pr.owner.clone(), pr.repo.clone(), pr.pr_number), t)
+        })
+        .collect();
+    let shared = Arc::new(HubShared {
+        trackers: Mutex::new(trackers),
+        update_available: Arc::new(AtomicBool::new(false)),
+        server_instance_id: "test-instance".to_string(),
+        inbox,
+        inbox_cache,
+        inbox_refresh_wait,
+    });
+    thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let _ = handle(request, &shared);
+        }
+    });
+    port
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,6 +1126,8 @@ mod tests {
             update_available: Arc::new(AtomicBool::new(false)),
             server_instance_id: "test-instance".to_string(),
             inbox: None,
+            inbox_cache: None,
+            inbox_refresh_wait: INBOX_REFRESH_WAIT,
         })
     }
 
@@ -972,8 +1140,12 @@ mod tests {
         assert_eq!(inbox_refresh_gate(&Method::Post, Some("::ffff:127.0.0.1".parse().unwrap()), true, true), Ok(()));
         // other machines (a tailnet peer, say) are refused before anything else
         for peer in ["100.64.1.2", "192.168.1.5", "::ffff:100.64.1.2", "fd7a:115c:a1e0::1"] {
-            let refused = inbox_refresh_gate(&Method::Post, Some(peer.parse().unwrap()), true, true);
-            assert_eq!(refused.unwrap_err().0, 403, "{peer}");
+            let (status, body) = inbox_refresh_gate(&Method::Post, Some(peer.parse().unwrap()), true, true).unwrap_err();
+            assert_eq!(status, 403, "{peer}");
+            // and told why, whatever else is wrong with the request
+            assert_eq!(body, inbox_local_only_json(), "{peer}");
+            let (status, body) = inbox_refresh_gate(&Method::Get, Some(peer.parse().unwrap()), false, false).unwrap_err();
+            assert_eq!((status, body), (403, inbox_local_only_json()), "{peer}");
         }
         assert_eq!(inbox_refresh_gate(&Method::Post, None, true, true).unwrap_err().0, 403);
         assert_eq!(inbox_refresh_gate(&Method::Get, LOOPBACK, true, true).unwrap_err().0, 405);
@@ -981,7 +1153,7 @@ mod tests {
         assert_eq!(inbox_refresh_gate(&Method::Post, LOOPBACK, false, true).unwrap_err().0, 403);
         assert_eq!(
             inbox_refresh_gate(&Method::Post, LOOPBACK, true, false),
-            Err((404, r#"{"status":"disabled"}"#))
+            Err((404, r#"{"status":"disabled"}"#.to_string()))
         );
     }
 
@@ -992,27 +1164,275 @@ mod tests {
         assert_eq!(refresh_outcome_response(RefreshOutcome::TimedOut).0, 504);
     }
 
-    /// A hub listener on an ephemeral loopback port, served by `handle`.
     fn serve_hub(inbox: Option<Arc<RefreshHandle>>, wait: Duration) -> u16 {
-        let server = Server::http("127.0.0.1:0").unwrap();
-        let port = server.server_addr().to_ip().unwrap().port();
-        let shared = Arc::new(HubShared {
+        serve_test_hub(Vec::new(), inbox, None, wait)
+    }
+
+    const TAILNET_PEER: Option<std::net::IpAddr> =
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 1, 2)));
+
+    fn sample_cache() -> crate::inbox::Cache {
+        let thread = |id: &str, title: &str| crate::inbox::Thread {
+            id: id.into(),
+            reason: "mention".into(),
+            unread: true,
+            updated_at: "2026-03-01T11:00:00Z".into(),
+            last_read_at: None,
+            repo: "acme/widgets".into(),
+            number: "42".into(),
+            title: title.into(),
+            kind: "PullRequest".into(),
+            repo_id: "777".into(),
+            page: "https://github.com/acme/widgets/pull/42".into(),
+            anchor: String::new(),
+            url: "https://github.com/acme/widgets/pull/42".into(),
+            notified: None,
+            activity: None,
+            last: Some(crate::inbox::Last { who: "alice".into(), what: "commented".into(), body: "hello".into() }),
+            last_key: None,
+            referrer: None,
+        };
+        crate::inbox::Cache {
+            fetched_at: 77,
+            threads: vec![thread("1", "Thing one"), thread("2", "<b>Thing</b> \"two\"")],
+            hidden: vec![thread("9", "Hidden thing")],
+            reviews: vec![crate::inbox::Review {
+                repo: "acme/gadgets".into(),
+                number: 8,
+                title: "Please look".into(),
+                author: "bob".into(),
+                updated_at: "2026-02-27T12:00:00Z".into(),
+                url: "https://github.com/acme/gadgets/pull/8".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn write_sample_cache(tag: &str) -> PathBuf {
+        let path = crate::inbox::testutil::tempdir(tag).join("inbox.json");
+        std::fs::write(&path, serde_json::to_string(&sample_cache()).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn this_machine_means_loopback_peers_only() {
+        for peer in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
+            assert!(is_this_machine(Some(peer.parse().unwrap())), "{peer}");
+        }
+        for peer in ["100.64.1.2", "192.168.1.5", "10.0.0.1", "0.0.0.0", "::ffff:100.64.1.2", "fd7a:115c:a1e0::1", "::"] {
+            assert!(!is_this_machine(Some(peer.parse().unwrap())), "{peer}");
+        }
+        assert!(!is_this_machine(None));
+    }
+
+    #[test]
+    fn inbox_json_is_the_same_view_as_the_cli() {
+        let path = write_sample_cache("hub-json");
+        let (status, body) = inbox_json_response(LOOPBACK, Some(&path));
+        assert_eq!(status, 200);
+        assert_eq!(body, crate::inbox::view::to_json(&sample_cache(), None));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["fetchedAt"], 77);
+        assert_eq!(v["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(v["threads"][1]["title"], "<b>Thing</b> \"two\"");
+        assert_eq!(v["reviews"][0]["author"], "bob");
+        // only the shown threads: nothing of the cache's bookkeeping
+        assert!(!body.contains("Hidden thing"));
+        assert!(v.get("error").is_none());
+
+        // a failing poll's reason rides along with the last good list
+        std::fs::write(crate::inbox::error_path(&path), "reviews: HTTP 502\n").unwrap();
+        let (status, body) = inbox_json_response(LOOPBACK, Some(&path));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, v["error"].as_str()), (200, Some("reviews: HTTP 502")));
+        assert_eq!(v["threads"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn inbox_json_when_disabled_or_not_polled_yet() {
+        assert_eq!(inbox_json_response(LOOPBACK, None), (404, r#"{"status":"disabled"}"#.to_string()));
+
+        // enabled, but no poll has succeeded: an empty list from time zero
+        let path = crate::inbox::testutil::tempdir("hub-json-none").join("inbox.json");
+        let (status, body) = inbox_json_response(LOOPBACK, Some(&path));
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"fetchedAt": 0, "threads": [], "reviews": []})
+        );
+        std::fs::write(crate::inbox::error_path(&path), "no token\n").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&inbox_json_response(LOOPBACK, Some(&path)).1).unwrap();
+        assert_eq!(v["error"], "no token");
+        // an unreadable cache is the same as none
+        std::fs::write(&path, "{not json").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&inbox_json_response(LOOPBACK, Some(&path)).1).unwrap();
+        assert_eq!(v["fetchedAt"], 0);
+    }
+
+    #[test]
+    fn other_machines_get_an_explanation_instead_of_the_inbox() {
+        let path = write_sample_cache("hub-remote");
+        for peer in [TAILNET_PEER, Some("fd7a:115c:a1e0::1".parse().unwrap()), None] {
+            // the API: 403 and the reason, enabled or not
+            for cache_path in [Some(path.as_path()), None] {
+                let (status, body) = inbox_json_response(peer, cache_path);
+                assert_eq!(status, 403);
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["error"], INBOX_LOCAL_ONLY);
+                assert!(!body.contains("Thing"), "{body}");
+            }
+            // the page: 403 and the same reason, as HTML
+            let (status, html) = inbox_page_response(peer);
+            assert_eq!(status, 403);
+            assert!(html.contains(&esc(INBOX_LOCAL_ONLY)));
+            assert!(html.contains(r#"id="hub-nav""#));
+            assert!(!html.contains("/api/inbox"));
+        }
+        assert!(INBOX_LOCAL_ONLY.contains("private GitHub notifications"));
+        assert!(INBOX_LOCAL_ONLY.contains("PR pages are served on every address the hub listens on"));
+        // the reason is one line of plain words
+        assert!(!INBOX_LOCAL_ONLY.contains('\n') && !INBOX_LOCAL_ONLY.contains("  "));
+    }
+
+    #[test]
+    fn inbox_page_for_this_machine_is_the_app_with_the_nav() {
+        let (status, html) = inbox_page_response(LOOPBACK);
+        assert_eq!(status, 200);
+        assert!(html.contains(r#"id="hub-nav""#));
+        assert!(!html.contains(web::HUB_NAV_PLACEHOLDER));
+        assert!(html.contains("'/api/inbox'"));
+        assert!(html.contains("/api/inbox/refresh"));
+        assert!(html.contains(INBOX_REFRESH_HEADER));
+        // Everything from GitHub is drawn as text, never parsed as markup.
+        for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+            assert!(!html.contains(sink), "{sink}");
+            assert!(!web::HUB_NAV.contains(sink), "{sink}");
+        }
+        // and nothing from the inbox is in the page itself
+        assert_eq!(html, inbox_page_response(Some("::1".parse().unwrap())).1);
+    }
+
+    fn hub_shared_with_inbox_cache(inbox_cache: Option<PathBuf>) -> HubShared {
+        HubShared {
             trackers: Mutex::new(HashMap::new()),
             update_available: Arc::new(AtomicBool::new(false)),
             server_instance_id: "test-instance".to_string(),
-            inbox,
-        });
-        thread::spawn(move || {
-            for request in server.incoming_requests() {
-                let path = request.url().split('?').next().unwrap_or("").to_string();
-                if path == "/api/inbox/refresh" {
-                    let _ = handle_inbox_refresh(request, &shared, wait);
-                } else {
-                    let _ = handle(request, &shared);
-                }
-            }
-        });
-        port
+            inbox: None,
+            inbox_cache,
+            inbox_refresh_wait: INBOX_REFRESH_WAIT,
+        }
+    }
+
+    #[test]
+    fn nav_counts_prs_and_the_inbox() {
+        let nav = |shared: &HubShared, peer| serde_json::from_str::<serde_json::Value>(&nav_json(shared, peer)).unwrap();
+
+        // no inbox: no link
+        let shared = hub_shared_with_inbox_cache(None);
+        assert_eq!(nav(&shared, LOOPBACK), serde_json::json!({"prs": 0, "inbox": null}));
+
+        let path = write_sample_cache("hub-nav");
+        let shared = hub_shared_with_inbox_cache(Some(path.clone()));
+        assert_eq!(
+            nav(&shared, LOOPBACK),
+            serde_json::json!({"prs": 0, "inbox": {"threads": 2, "reviews": 1, "error": false}})
+        );
+        std::fs::write(crate::inbox::error_path(&path), "boom").unwrap();
+        assert_eq!(nav(&shared, LOOPBACK)["inbox"]["error"], true);
+        // not polled yet: zeros
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(nav(&shared, LOOPBACK)["inbox"]["threads"], 0);
+
+        // tracked PRs are counted
+        let pr = parse_pr_path("/pr/owner/repo/42/").unwrap();
+        let tracker = get_or_create_tracker_for_test(&shared, &pr);
+        assert_eq!(nav(&shared, LOOPBACK)["prs"], 1);
+        tracker.request_stop();
+    }
+
+    #[test]
+    fn nav_gives_other_machines_no_inbox_counts() {
+        let path = write_sample_cache("hub-nav-remote");
+        let shared = hub_shared_with_inbox_cache(Some(path));
+        for peer in [TAILNET_PEER, None] {
+            // a plain link, nothing about what's behind it
+            assert_eq!(nav_json(&shared, peer), r#"{"inbox":{},"prs":0}"#);
+        }
+        // and no link at all when there's no inbox
+        assert_eq!(nav_json(&hub_shared_with_inbox_cache(None), TAILNET_PEER), r#"{"inbox":null,"prs":0}"#);
+    }
+
+    /// A tracker that never polls GitHub, registered like a real one.
+    fn get_or_create_tracker_for_test(shared: &HubShared, pr: &PrRoute) -> Arc<Shared> {
+        let tracker = web::idle_tracker_for_test(&pr.owner, &pr.repo, pr.pr_number);
+        let key = (pr.owner.clone(), pr.repo.clone(), pr.pr_number);
+        shared.trackers.lock().unwrap().insert(key, Arc::clone(&tracker));
+        tracker
+    }
+
+    #[test]
+    fn every_root_page_has_the_nav() {
+        for html in [render_none_page(false), render_chooser_page(&[], false)] {
+            assert!(html.contains(r#"<a href="/" id="hub-nav-prs">"#));
+            assert!(html.contains(r#"<a href="/inbox" id="hub-nav-inbox" hidden>"#));
+            assert!(html.contains("/api/nav"));
+            assert!(!html.contains("{nav}"));
+        }
+    }
+
+    #[test]
+    fn chooser_escapes_pr_titles() {
+        let peers = vec![PeerInfo {
+            pr_owner: "a".into(),
+            pr_repo: "b".into(),
+            pr_number: 7,
+            pr_title: Some("<script>alert(1)</script> & \"more\"".into()),
+            unresolved_threads: 0,
+            needs_response: 0,
+        }];
+        let html = render_chooser_page(&peers, false);
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;more&quot;"));
+        assert!(!html.contains("<script>alert(1)"));
+    }
+
+    #[test]
+    fn hub_routes_the_inbox_page_api_and_nav() {
+        let path = write_sample_cache("hub-routes");
+        let port = serve_test_hub(Vec::new(), None, Some(path), Duration::from_secs(1));
+        let http = reqwest::blocking::Client::new();
+        let get = |p: &str| http.get(format!("http://127.0.0.1:{}{}", port, p)).send().unwrap();
+
+        for page in ["/inbox", "/inbox/", "/inbox?x=1"] {
+            let r = get(page);
+            assert_eq!(r.status().as_u16(), 200, "{page}");
+            assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
+            assert!(r.text().unwrap().contains(r#"id="open-all""#));
+        }
+        let r = get("/api/inbox");
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(r.headers()["content-type"], "application/json");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(r.text().unwrap(), crate::inbox::view::to_json(&sample_cache(), None));
+        let v: serde_json::Value = get("/api/nav").json().unwrap();
+        assert_eq!(v, serde_json::json!({"prs": 0, "inbox": {"threads": 2, "reviews": 1, "error": false}}));
+        assert!(get("/").text().unwrap().contains(r#"id="hub-nav""#));
+
+        // reading only: these aren't things to POST to, and nothing else
+        // under /inbox or /api/inbox hands the cache out
+        let post = |p: &str| http.post(format!("http://127.0.0.1:{}{}", port, p)).send().unwrap().status().as_u16();
+        assert_eq!(post("/inbox"), 404);
+        assert_eq!(post("/api/inbox"), 404);
+        for path in ["/api/inbox/", "/api/inbox/cache", "/inbox/cache", "/inbox.json"] {
+            assert_eq!(get(path).status().as_u16(), 404, "{path}");
+        }
+
+        // a hub without an inbox still serves the page (which says so)
+        let port = serve_test_hub(Vec::new(), None, None, Duration::from_secs(1));
+        let get = |p: &str| http.get(format!("http://127.0.0.1:{}{}", port, p)).send().unwrap();
+        assert_eq!(get("/inbox").status().as_u16(), 200);
+        let r = get("/api/inbox");
+        assert_eq!((r.status().as_u16(), r.text().unwrap().as_str()), (404, r#"{"status":"disabled"}"#));
+        assert_eq!(get("/api/nav").text().unwrap(), r#"{"inbox":null,"prs":0}"#);
     }
 
     #[test]
@@ -1039,11 +1459,6 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/api/inbox/refresh", port);
         assert_eq!(http.post(&url).send().unwrap().status().as_u16(), 403);
         assert_eq!(http.get(&url).header(INBOX_REFRESH_HEADER, "1").send().unwrap().status().as_u16(), 405);
-        // and there's no route that hands the inbox out
-        for path in ["/api/inbox", "/api/inbox/", "/inbox", "/api/inbox/cache"] {
-            let status = http.get(format!("http://127.0.0.1:{}{}", port, path)).send().unwrap().status();
-            assert_eq!(status.as_u16(), 404, "{path}");
-        }
     }
 
     #[test]

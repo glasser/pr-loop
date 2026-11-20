@@ -1,0 +1,54 @@
+<nav id="hub-nav">
+  <a href="/" id="hub-nav-prs">PRs</a>
+  <a href="/inbox" id="hub-nav-inbox" hidden>Inbox</a>
+</nav>
+<style>
+  #hub-nav {
+    display: flex;
+    gap: 16px;
+    padding: 6px 16px;
+    font-size: 12px;
+    border-bottom: 1px solid var(--border, #d0d7de);
+  }
+  #hub-nav a { color: var(--muted, #656d76); text-decoration: none; }
+  #hub-nav a[hidden] { display: none; }
+  #hub-nav a:hover { color: var(--accent, #0969da); }
+  #hub-nav a.current { color: var(--fg, #1f2328); font-weight: 600; }
+</style>
+<script>
+// The strip at the top of every hub page: links to the PR list and the
+// inbox, with counts from /api/nav. The hub leaves the inbox out of that
+// answer when it isn't keeping one, and leaves the counts out for viewers on
+// other machines (the inbox is only shown to this machine).
+(() => {
+  const prs = document.getElementById('hub-nav-prs');
+  const inbox = document.getElementById('hub-nav-inbox');
+  if (location.pathname === '/') prs.classList.add('current');
+  if (location.pathname === '/inbox' || location.pathname === '/inbox/') inbox.classList.add('current');
+  const isCount = (n) => Number.isInteger(n) && n >= 0;
+  async function poll() {
+    try {
+      const r = await fetch('/api/nav', { cache: 'no-store' });
+      if (!r.ok) return;
+      const v = await r.json();
+      prs.textContent = isCount(v.prs) ? `PRs ${v.prs}` : 'PRs';
+      if (!v.inbox) {
+        inbox.hidden = true;
+        return;
+      }
+      let label = 'Inbox';
+      if (isCount(v.inbox.threads)) {
+        label += ` ${v.inbox.threads}`;
+        if (isCount(v.inbox.reviews) && v.inbox.reviews > 0) label += ` · ${v.inbox.reviews} rev`;
+        if (v.inbox.error) label += ' ⚠';
+      }
+      inbox.textContent = label;
+      inbox.hidden = false;
+    } catch (_) {}
+  }
+  poll();
+  setInterval(poll, 5000);
+  // The inbox page says when it has just drawn a different list.
+  window.addEventListener('pr-loop-inbox-changed', poll);
+})();
+</script>

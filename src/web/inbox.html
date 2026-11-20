@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Inbox · pr-loop hub</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --fg: #1f2328;
+    --muted: #656d76;
+    --border: #d0d7de;
+    --accent: #0969da;
+    --danger-fg: #cf222e;
+    --thread-bg: #f6f8fa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --fg: #c9d1d9;
+      --muted: #8b949e;
+      --border: #30363d;
+      --accent: #58a6ff;
+      --danger-fg: #ff7b72;
+      --thread-bg: #161b22;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 720px; margin: 24px auto 48px; padding: 0 16px; }
+  .bar { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+  h1, h2 { font-size: 18px; margin: 0; }
+  h2 { margin: 28px 0 12px; }
+  .count { color: var(--muted); font-weight: 400; }
+  .as-of { margin-left: auto; color: var(--muted); font-size: 12px; }
+  button {
+    font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 12px;
+    border: 1px solid var(--border); background: var(--thread-bg); color: var(--fg); cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.6; cursor: default; }
+  .warn { color: var(--danger-fg); font-size: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
+  .empty { color: var(--muted); padding: 12px 0; }
+  .item {
+    display: block; padding: 10px 14px; border: 1px solid var(--border);
+    border-radius: 6px; margin-bottom: 10px; text-decoration: none; color: inherit;
+  }
+  a.item:hover { border-color: var(--accent); }
+  .item .title { font-weight: 600; overflow-wrap: anywhere; }
+  .item .last {
+    margin-top: 3px; font-size: 13px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .item .who { color: var(--accent); }
+  .item .body { color: var(--muted); }
+  .item .meta { margin-top: 4px; font-size: 12px; color: var(--muted); }
+  code { background: var(--thread-bg); padding: 2px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<!--__PR_LOOP_HUB_NAV__-->
+<main>
+  <div class="bar">
+    <h1>Inbox <span class="count" id="thread-count"></span></h1>
+    <span class="as-of" id="as-of"></span>
+    <button id="open-all" hidden>open all</button>
+    <button id="refresh" hidden>refresh</button>
+  </div>
+  <div class="warn" id="notice" hidden></div>
+  <div class="warn" id="error" hidden></div>
+  <div id="threads"><div class="empty">Loading…</div></div>
+  <div id="reviews-section" hidden>
+    <h2>Review requests <span class="count" id="review-count"></span></h2>
+    <div id="reviews"></div>
+  </div>
+</main>
+<script>
+// The inbox `pr-loop hub` keeps, as a page. It draws what GET /api/inbox
+// returns (the same JSON as `pr-loop inbox --json`) and asks again every few
+// seconds; "refresh" has the hub check GitHub right now.
+//
+// Titles, names and comment snippets come from GitHub, written by anyone:
+// they only ever reach the DOM as text nodes (never as markup), and a link is
+// only made for a URL that is plainly a page on https://github.com/. pr-loop
+// already checks that; this checks again.
+
+const REREAD_MS = 5000;
+const GITHUB_URL = /^https:\/\/github\.com\/[A-Za-z0-9._\/?=&%#:+-]+$/;
+const REASON = { author: 'yours', comment: 'commented', mention: 'mentioned', state_change: 'merged/closed' };
+
+const $ = (id) => document.getElementById(id);
+const str = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v) : '');
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function ago(iso) {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return '?';
+  const s = Math.max(0, Math.floor((Date.now() - then) / 1000));
+  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
+// A row: a link to `url` when it is a GitHub page, plain otherwise.
+function item(url) {
+  if (!GITHUB_URL.test(url)) return el('div', 'item');
+  const a = el('a', 'item');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  return a;
+}
+
+function threadRow(t) {
+  const row = item(str(t.url));
+  row.classList.add('thread');
+  row.append(el('div', 'title', str(t.title)));
+  if (t.last && typeof t.last === 'object') {
+    const last = el('div', 'last');
+    last.append(el('span', 'who', str(t.last.who)), ` ${str(t.last.what)}`);
+    if (str(t.last.body)) last.append(el('span', 'body', `: ${str(t.last.body)}`));
+    row.append(last);
+  }
+  const reason = Object.hasOwn(REASON, t.reason) ? REASON[t.reason] : 'participating';
+  row.append(el('div', 'meta', `${str(t.repo)}#${str(t.number)} · ${reason} · ${ago(t.updatedAt)}`));
+  return row;
+}
+
+function reviewRow(r) {
+  const row = item(str(r.url));
+  row.classList.add('review');
+  row.append(el('div', 'title', str(r.title)));
+  row.append(el('div', 'meta', `${str(r.repo)}#${str(r.number)} · ${str(r.author)} · ${ago(r.updatedAt)}`));
+  return row;
+}
+
+function show(id, text) {
+  const node = $(id);
+  node.textContent = text || '';
+  node.hidden = !text;
+}
+
+function message(text) {
+  return el('div', 'empty', text);
+}
+
+// The links "open all" opens: the ones last drawn.
+let threadUrls = [];
+// Why the last "refresh" (or "open all") didn't do what was asked.
+let notice = '';
+let isRefreshing = false;
+// What the page last drew from, so asking again and getting the same answer
+// redraws nothing (ages aside: those are redrawn once a minute).
+let lastDrawn = '';
+
+function drawUnavailable(text, canRefresh) {
+  threadUrls = [];
+  $('thread-count').textContent = '';
+  $('as-of').textContent = '';
+  $('open-all').hidden = true;
+  $('refresh').hidden = !canRefresh;
+  show('error', '');
+  $('threads').replaceChildren(text);
+  $('reviews-section').hidden = true;
+  document.title = 'Inbox · pr-loop hub';
+}
+
+function draw(v) {
+  const threads = Array.isArray(v.threads) ? v.threads : [];
+  const reviews = Array.isArray(v.reviews) ? v.reviews : [];
+  $('refresh').hidden = false;
+  show('error', v.error ? `⚠ ${str(v.error)}` : '');
+  if (!v.fetchedAt) {
+    // the hub is keeping an inbox, but no poll has succeeded yet
+    drawUnavailable(message(v.error ? 'No inbox yet.' : 'Waiting for the first check of GitHub…'), true);
+    show('error', v.error ? `⚠ ${str(v.error)}` : '');
+    return;
+  }
+  threadUrls = threads.map((t) => str(t.url)).filter((u) => GITHUB_URL.test(u));
+  $('thread-count').textContent = String(threads.length);
+  $('as-of').textContent = `as of ${new Date(v.fetchedAt * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+  $('open-all').hidden = threadUrls.length === 0;
+  $('threads').replaceChildren(...(threads.length ? threads.map(threadRow) : [message('Nothing here.')]));
+  $('review-count').textContent = String(reviews.length);
+  $('reviews').replaceChildren(...reviews.map(reviewRow));
+  $('reviews-section').hidden = false;
+  document.title = `Inbox ${threads.length}${reviews.length ? ` · ${reviews.length} rev` : ''} · pr-loop hub`;
+}
+
+function notEnabled() {
+  const box = el('div', 'empty');
+  box.append(
+    'The hub isn’t keeping an inbox. Set ', el('code', '', 'enabled = true'), ' under ',
+    el('code', '', '[inbox]'), ' in ', el('code', '', '~/.config/pr-loop/config.toml'),
+    ', then restart the hub.',
+  );
+  return box;
+}
+
+async function load() {
+  let stamp;
+  let render;
+  try {
+    const r = await fetch('/api/inbox', { cache: 'no-store' });
+    const text = await r.text();
+    if (r.ok) {
+      const v = JSON.parse(text);
+      render = () => draw(v);
+    } else if (r.status === 404) {
+      render = () => drawUnavailable(notEnabled(), false);
+    } else {
+      let why = `The hub answered HTTP ${r.status}.`;
+      try { why = str(JSON.parse(text).error) || why; } catch (_) {}
+      render = () => drawUnavailable(message(why), false);
+    }
+    stamp = `${r.status}\n${text}`;
+  } catch (_) {
+    stamp = 'unreachable';
+    render = () => show('error', '⚠ Can’t reach the pr-loop hub. Is it still running?');
+  }
+  stamp += `\n${Math.floor(Date.now() / 60000)}`;
+  if (stamp !== lastDrawn) {
+    lastDrawn = stamp;
+    render();
+    window.dispatchEvent(new Event('pr-loop-inbox-changed'));
+  }
+  show('notice', notice);
+}
+
+$('refresh').addEventListener('click', async () => {
+  if (isRefreshing) return;
+  isRefreshing = true;
+  const button = $('refresh');
+  button.disabled = true;
+  button.textContent = 'refreshing…';
+  notice = '';
+  show('notice', '');
+  try {
+    // The header marks this as coming from a pr-loop page: another site can
+    // make a browser POST here, but not with a custom header.
+    const r = await fetch('/api/inbox/refresh', { method: 'POST', headers: { 'X-Pr-Loop': '1' } });
+    // 502: the check ran and failed; the reason arrives with the list.
+    if (r.status === 504) notice = '⚠ The refresh timed out; the hub may still be working on it.';
+    else if (!r.ok && r.status !== 502) notice = `⚠ Refresh failed (HTTP ${r.status}).`;
+  } catch (_) {
+    notice = '⚠ Refresh failed: can’t reach the pr-loop hub.';
+  }
+  lastDrawn = '';
+  await load();
+  button.disabled = false;
+  button.textContent = 'refresh';
+  isRefreshing = false;
+});
+
+// Browsers only let a page open tabs while handling a click, so every tab is
+// opened right here, before anything asynchronous. A browser that blocks
+// pop-ups may still stop all but the first; say so if it does.
+$('open-all').addEventListener('click', () => {
+  let blocked = 0;
+  for (const url of threadUrls) {
+    const w = window.open(url, '_blank');
+    if (w) {
+      try { w.opener = null; } catch (_) {}
+    } else {
+      blocked += 1;
+    }
+  }
+  notice = blocked
+    ? `⚠ Your browser blocked ${blocked} of ${threadUrls.length} tabs. Allow pop-ups for this page, then try again.`
+    : '';
+  show('notice', notice);
+});
+
+load();
+setInterval(load, REREAD_MS);
+</script>
+</body>
+</html>
