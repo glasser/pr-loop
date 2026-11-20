@@ -178,6 +178,24 @@ pub enum Command {
     /// `statusLine` command. Prints nothing when no loops are running.
     Statusline,
 
+    /// Print your GitHub inbox: the notification threads where someone
+    /// (not you, not a bot) has done something since you last looked, and
+    /// the PRs that personally request your review. Reads the cache that
+    /// `pr-loop hub` keeps when `[inbox] enabled = true` is in the config
+    /// file; never talks to GitHub itself.
+    Inbox {
+        /// Print the inbox as JSON instead of text, for programs (the
+        /// gh-inbox plugin's pane reads this):
+        /// `{fetchedAt, threads: [{id, reason, unread, updatedAt, repo,
+        /// number, title, url, last: {who, what, body} | null}], reviews:
+        /// [{repo, number, title, author, updatedAt, url}], error?}`.
+        /// `threads` are the shown ones only, newest first; `error` is why
+        /// the last poll failed, when it did.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<InboxAction>,
+    },
     /// Manage the per-viewer "Viewed" checkboxes on the PR's Files Changed tab.
     ViewState {
         #[command(subcommand)]
@@ -226,6 +244,25 @@ pub enum ViewStateAction {
 }
 
 #[derive(clap::Subcommand, Debug)]
+pub enum InboxAction {
+    /// Ask the hub to poll GitHub right now, and wait until it has.
+    Refresh,
+    /// Print the path of the inbox cache file (whether or not it exists).
+    Path,
+    /// Run one poll cycle in this process, without the hub, against the
+    /// given cache file (which also seeds it), and report what it cost.
+    /// For trying the poller out by hand.
+    #[command(hide = true)]
+    PollOnce {
+        #[arg(long)]
+        cache_path: PathBuf,
+        /// Keep going for this many cycles, a poll interval apart.
+        #[arg(long, default_value = "1")]
+        cycles: u32,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
 pub enum ConfigAction {
     /// Print the path to the config file (whether or not it exists).
     Path,
@@ -243,6 +280,26 @@ mod tests {
     fn verify_cli() {
         // Verifies that the CLI is well-formed
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parse_inbox_subcommands() {
+        let cli = Cli::parse_from(["pr-loop", "inbox"]);
+        assert!(matches!(cli.command, Some(Command::Inbox { json: false, action: None })));
+        let cli = Cli::parse_from(["pr-loop", "inbox", "--json"]);
+        assert!(matches!(cli.command, Some(Command::Inbox { json: true, action: None })));
+        let cli = Cli::parse_from(["pr-loop", "inbox", "refresh"]);
+        assert!(matches!(cli.command, Some(Command::Inbox { action: Some(InboxAction::Refresh), .. })));
+        let cli = Cli::parse_from(["pr-loop", "inbox", "path"]);
+        assert!(matches!(cli.command, Some(Command::Inbox { action: Some(InboxAction::Path), .. })));
+        let cli = Cli::parse_from(["pr-loop", "inbox", "poll-once", "--cache-path", "/x/y.json"]);
+        match cli.command {
+            Some(Command::Inbox { action: Some(InboxAction::PollOnce { cache_path, cycles }), .. }) => {
+                assert_eq!(cache_path, PathBuf::from("/x/y.json"));
+                assert_eq!(cycles, 1);
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
     }
 
     #[test]

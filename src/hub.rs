@@ -23,11 +23,17 @@
 //   - `/pr/<owner>/<repo>/<pr>/<rest>` is served in-process by that PR's
 //     tracker.
 //
+//   - `POST /api/inbox/refresh` (this machine only) asks the GitHub inbox
+//     poller, a thread the hub runs when `[inbox]` is enabled in config, to
+//     poll now. That poller is otherwise independent of everything above;
+//     see `crate::inbox`. The inbox itself is never served here.
+//
 // Use one stable URL (http://127.0.0.1:10099/) as your bookmark and never
 // chase per-PR processes or ports. With a Tailscale bind address added in
 // config, the same URL works from your phone.
 
 use crate::github::PrContext;
+use crate::inbox::poller::{self, RefreshHandle, RefreshOutcome};
 use crate::web::{self, PeerInfo, RequestContext, Shared};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -52,7 +58,7 @@ const REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 type PrKey = (String, String, u64);
 
-pub fn run(binds: &[String], port: u16) -> Result<()> {
+pub fn run(binds: &[String], port: u16, cfg: &crate::config::Config) -> Result<()> {
     let bind_list: Vec<String> = if binds.is_empty() {
         vec![crate::config::DEFAULT_BIND.to_string()]
     } else {
@@ -71,6 +77,7 @@ pub fn run(binds: &[String], port: u16) -> Result<()> {
         trackers: Mutex::new(HashMap::new()),
         update_available: Arc::new(AtomicBool::new(false)),
         server_instance_id: new_server_instance_id(),
+        inbox: start_inbox(cfg),
     });
 
     // Watch our own binary for rebuilds. Canonicalize so we follow symlinks
@@ -138,6 +145,135 @@ struct HubShared {
     trackers: Mutex<HashMap<PrKey, Arc<Shared>>>,
     update_available: Arc<AtomicBool>,
     server_instance_id: String,
+    /// The inbox poller's doorbell, when `[inbox]` is enabled.
+    inbox: Option<Arc<RefreshHandle>>,
+}
+
+/// Starts the GitHub inbox poller thread (see `crate::inbox`) if the config
+/// asks for it. A config it can't run with is reported, here and in the
+/// inbox's error file (so the status line shows it), and the hub carries on
+/// without an inbox.
+fn start_inbox(cfg: &crate::config::Config) -> Option<Arc<RefreshHandle>> {
+    if !cfg.inbox_enabled() {
+        return None;
+    }
+    let started = poller::Settings::from_config(cfg).and_then(|settings| {
+        let client = crate::inbox::client::RealInboxClient::new()?;
+        Ok((settings, client))
+    });
+    match started {
+        Ok((settings, client)) => {
+            eprintln!("pr-loop hub: keeping the GitHub inbox in {}", settings.cache_path.display());
+            let handle = Arc::new(RefreshHandle::default());
+            let for_thread = Arc::clone(&handle);
+            thread::spawn(move || poller::run(Arc::new(client), settings, for_thread));
+            Some(handle)
+        }
+        Err(e) => {
+            eprintln!("pr-loop hub: inbox not started: {:#}", e);
+            if let Some(path) = crate::inbox::cache_path(cfg) {
+                let _ = std::fs::write(crate::inbox::error_path(&path), format!("{:#}\n", e));
+            }
+            None
+        }
+    }
+}
+
+/// Header `POST /api/inbox/refresh` must carry. A web page in a browser on
+/// this machine can make the browser POST to 127.0.0.1, but not with a
+/// custom header (that needs a CORS preflight, which the hub never grants).
+pub const INBOX_REFRESH_HEADER: &str = "X-Pr-Loop";
+/// How long the hub lets a refresh request wait for the poll to finish.
+const INBOX_REFRESH_WAIT: Duration = Duration::from_secs(90);
+/// How long `pr-loop inbox refresh` waits for the hub's answer.
+pub const INBOX_REFRESH_CLIENT_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// Whether a request to `/api/inbox/refresh` may trigger a poll; if not, the
+/// status and body to refuse it with.
+///
+/// The hub may be bound to non-loopback addresses (a Tailscale IP, say), so
+/// this endpoint only listens to this machine. And note what it doesn't do:
+/// it never returns anything from the inbox, only whether the poll worked.
+/// The inbox's contents are not served over HTTP at all.
+fn inbox_refresh_gate(
+    method: &Method,
+    peer: Option<std::net::IpAddr>,
+    has_header: bool,
+    is_enabled: bool,
+) -> std::result::Result<(), (u16, &'static str)> {
+    if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+        return Err((403, r#"{"status":"forbidden"}"#));
+    }
+    if *method != Method::Post {
+        return Err((405, r#"{"status":"method not allowed"}"#));
+    }
+    if !has_header {
+        return Err((403, r#"{"status":"forbidden"}"#));
+    }
+    if !is_enabled {
+        return Err((404, r#"{"status":"disabled"}"#));
+    }
+    Ok(())
+}
+
+fn refresh_outcome_response(outcome: RefreshOutcome) -> (u16, &'static str) {
+    match outcome {
+        RefreshOutcome::Refreshed => (200, r#"{"status":"ok"}"#),
+        RefreshOutcome::Failed => (502, r#"{"status":"failed"}"#),
+        RefreshOutcome::TimedOut => (504, r#"{"status":"timeout"}"#),
+    }
+}
+
+fn handle_inbox_refresh(request: tiny_http::Request, shared: &Arc<HubShared>, wait: Duration) -> Result<()> {
+    let has_header = request
+        .headers()
+        .iter()
+        .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case(INBOX_REFRESH_HEADER));
+    let peer = request.remote_addr().map(|a| a.ip());
+    if let Err((status, body)) = inbox_refresh_gate(request.method(), peer, has_header, shared.inbox.is_some()) {
+        return respond_json(request, body, status);
+    }
+    let Some(handle) = shared.inbox.clone() else { unreachable!("the gate checked") };
+    // The poll can take a while, and this listener handles one request at a
+    // time: wait for it on a thread of its own.
+    thread::spawn(move || {
+        let (status, body) = refresh_outcome_response(handle.refresh(wait));
+        let _ = respond_json(request, body, status);
+    });
+    Ok(())
+}
+
+/// How a `pr-loop inbox refresh` went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxRefresh {
+    Refreshed,
+    /// The hub polled and the poll failed (the inbox's error file says why).
+    Failed,
+    TimedOut,
+    /// The hub is running without `[inbox] enabled = true`.
+    Disabled,
+    Unreachable(String),
+}
+
+/// Asks the hub on this machine to poll the inbox now, and waits for it.
+pub fn request_inbox_refresh(port: u16, timeout: Duration) -> InboxRefresh {
+    let url = format!("http://127.0.0.1:{}/api/inbox/refresh", port);
+    let sent = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+        .and_then(|client| client.post(&url).header(INBOX_REFRESH_HEADER, "1").send());
+    match sent {
+        Ok(response) => match response.status().as_u16() {
+            200 => InboxRefresh::Refreshed,
+            502 => InboxRefresh::Failed,
+            504 => InboxRefresh::TimedOut,
+            // an older hub (no such route) answers 404 too
+            404 => InboxRefresh::Disabled,
+            other => InboxRefresh::Unreachable(format!("unexpected HTTP {}", other)),
+        },
+        Err(e) if e.is_timeout() => InboxRefresh::TimedOut,
+        Err(e) => InboxRefresh::Unreachable(e.without_url().to_string()),
+    }
 }
 
 /// Periodically drop trackers that haven't been re-registered recently, or
@@ -212,6 +348,10 @@ fn handle(mut request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()
                 400,
             ),
         };
+    }
+
+    if path == "/api/inbox/refresh" {
+        return handle_inbox_refresh(request, shared, INBOX_REFRESH_WAIT);
     }
 
     // Root page — always the chooser.
@@ -750,7 +890,117 @@ mod tests {
             trackers: Mutex::new(HashMap::new()),
             update_available: Arc::new(AtomicBool::new(false)),
             server_instance_id: "test-instance".to_string(),
+            inbox: None,
         })
+    }
+
+    const LOOPBACK: Option<std::net::IpAddr> = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+    #[test]
+    fn inbox_refresh_gate_allows_only_local_marked_posts() {
+        assert_eq!(inbox_refresh_gate(&Method::Post, LOOPBACK, true, true), Ok(()));
+        assert_eq!(inbox_refresh_gate(&Method::Post, Some("::1".parse().unwrap()), true, true), Ok(()));
+        assert_eq!(inbox_refresh_gate(&Method::Post, Some("::ffff:127.0.0.1".parse().unwrap()), true, true), Ok(()));
+        // other machines (a tailnet peer, say) are refused before anything else
+        for peer in ["100.64.1.2", "192.168.1.5", "::ffff:100.64.1.2", "fd7a:115c:a1e0::1"] {
+            let refused = inbox_refresh_gate(&Method::Post, Some(peer.parse().unwrap()), true, true);
+            assert_eq!(refused.unwrap_err().0, 403, "{peer}");
+        }
+        assert_eq!(inbox_refresh_gate(&Method::Post, None, true, true).unwrap_err().0, 403);
+        assert_eq!(inbox_refresh_gate(&Method::Get, LOOPBACK, true, true).unwrap_err().0, 405);
+        // a browser's cross-site form POST carries no custom header
+        assert_eq!(inbox_refresh_gate(&Method::Post, LOOPBACK, false, true).unwrap_err().0, 403);
+        assert_eq!(
+            inbox_refresh_gate(&Method::Post, LOOPBACK, true, false),
+            Err((404, r#"{"status":"disabled"}"#))
+        );
+    }
+
+    #[test]
+    fn refresh_outcomes_map_to_statuses_without_contents() {
+        assert_eq!(refresh_outcome_response(RefreshOutcome::Refreshed), (200, r#"{"status":"ok"}"#));
+        assert_eq!(refresh_outcome_response(RefreshOutcome::Failed).0, 502);
+        assert_eq!(refresh_outcome_response(RefreshOutcome::TimedOut).0, 504);
+    }
+
+    /// A hub listener on an ephemeral loopback port, served by `handle`.
+    fn serve_hub(inbox: Option<Arc<RefreshHandle>>, wait: Duration) -> u16 {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let shared = Arc::new(HubShared {
+            trackers: Mutex::new(HashMap::new()),
+            update_available: Arc::new(AtomicBool::new(false)),
+            server_instance_id: "test-instance".to_string(),
+            inbox,
+        });
+        thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let path = request.url().split('?').next().unwrap_or("").to_string();
+                if path == "/api/inbox/refresh" {
+                    let _ = handle_inbox_refresh(request, &shared, wait);
+                } else {
+                    let _ = handle(request, &shared);
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn inbox_refresh_round_trip() {
+        // a real poller thread, against the fake GitHub
+        let dir = crate::inbox::testutil::tempdir("hub");
+        let settings = poller::Settings {
+            bots: crate::inbox::rules::BotRules::new(&[], None).unwrap(),
+            participation_days: 30,
+            cache_path: dir.join("inbox.json"),
+        };
+        let handle = Arc::new(RefreshHandle::default());
+        {
+            let handle = Arc::clone(&handle);
+            let client = Arc::new(crate::inbox::client::fake::FakeInboxClient::new());
+            thread::spawn(move || poller::run(client, settings, handle));
+        }
+        let port = serve_hub(Some(handle), Duration::from_secs(30));
+        assert_eq!(request_inbox_refresh(port, Duration::from_secs(30)), InboxRefresh::Refreshed);
+        assert!(dir.join("inbox.json").exists());
+
+        // without the header, or with GET, nothing happens
+        let http = reqwest::blocking::Client::new();
+        let url = format!("http://127.0.0.1:{}/api/inbox/refresh", port);
+        assert_eq!(http.post(&url).send().unwrap().status().as_u16(), 403);
+        assert_eq!(http.get(&url).header(INBOX_REFRESH_HEADER, "1").send().unwrap().status().as_u16(), 405);
+        // and there's no route that hands the inbox out
+        for path in ["/api/inbox", "/api/inbox/", "/inbox", "/api/inbox/cache"] {
+            let status = http.get(format!("http://127.0.0.1:{}{}", port, path)).send().unwrap().status();
+            assert_eq!(status.as_u16(), 404, "{path}");
+        }
+    }
+
+    #[test]
+    fn inbox_refresh_when_disabled_failing_slow_or_absent() {
+        let port = serve_hub(None, Duration::from_secs(1));
+        assert_eq!(request_inbox_refresh(port, Duration::from_secs(10)), InboxRefresh::Disabled);
+
+        // a poller that never answers: the hub gives up first...
+        let stuck = Arc::new(RefreshHandle::default());
+        let port = serve_hub(Some(Arc::clone(&stuck)), Duration::from_millis(50));
+        assert_eq!(request_inbox_refresh(port, Duration::from_secs(10)), InboxRefresh::TimedOut);
+        // ...or the client does
+        let port = serve_hub(Some(stuck), Duration::from_secs(5));
+        assert_eq!(request_inbox_refresh(port, Duration::from_millis(100)), InboxRefresh::TimedOut);
+
+        // nothing listening
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(matches!(
+            request_inbox_refresh(free, Duration::from_secs(2)),
+            InboxRefresh::Unreachable(_)
+        ));
+    }
+
+    #[test]
+    fn inbox_does_not_start_when_disabled() {
+        assert!(start_inbox(&crate::config::Config::default()).is_none());
     }
 
     #[test]

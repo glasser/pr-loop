@@ -1,0 +1,120 @@
+query InboxTimeline($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      ... on PullRequest {
+        timelineItems(
+          last: 20
+          itemTypes: [
+            ISSUE_COMMENT
+            PULL_REQUEST_REVIEW
+            PULL_REQUEST_COMMIT
+            MERGED_EVENT
+            CLOSED_EVENT
+            REOPENED_EVENT
+            READY_FOR_REVIEW_EVENT
+          ]
+        ) {
+          nodes {
+            __typename
+            ... on IssueComment {
+              author {
+                __typename
+                login
+              }
+              body
+              createdAt
+            }
+            ... on PullRequestReview {
+              author {
+                __typename
+                login
+              }
+              state
+              body
+              submittedAt
+              comments(first: 1) {
+                nodes {
+                  body
+                }
+              }
+            }
+            ... on PullRequestCommit {
+              commit {
+                messageHeadline
+                committedDate
+                additions
+                deletions
+                parents {
+                  totalCount
+                }
+                author {
+                  user {
+                    login
+                  }
+                  name
+                }
+              }
+            }
+            ... on MergedEvent {
+              actor {
+                __typename
+                login
+              }
+              createdAt
+            }
+            ... on ClosedEvent {
+              actor {
+                __typename
+                login
+              }
+              createdAt
+            }
+            ... on ReopenedEvent {
+              actor {
+                __typename
+                login
+              }
+              createdAt
+            }
+            ... on ReadyForReviewEvent {
+              actor {
+                __typename
+                login
+              }
+              createdAt
+            }
+          }
+        }
+      }
+      ... on Issue {
+        timelineItems(last: 20, itemTypes: [ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT]) {
+          nodes {
+            __typename
+            ... on IssueComment {
+              author {
+                __typename
+                login
+              }
+              body
+              createdAt
+            }
+            ... on ClosedEvent {
+              actor {
+                __typename
+                login
+              }
+              createdAt
+            }
+            ... on ReopenedEvent {
+              actor {
+                __typename
+                login
+              }
+              createdAt
+            }
+          }
+        }
+      }
+    }
+  }
+}

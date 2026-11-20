@@ -33,6 +33,11 @@ urlencoding = "2"
 # TOML parsing for ~/.config/pr-loop/config.toml
 toml = "0.8"
 
+# `pr-loop hub`'s GitHub inbox (src/inbox/): the configurable bot-comment
+# pattern, and the notification-referrer encoding
+regex = "1"
+base64 = "0.22"
+
 # kill(pid, 0) liveness checks for the in-progress-wait registry (src/loops.rs)
 libc = "0.2"
 

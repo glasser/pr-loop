@@ -1,0 +1,22 @@
+query InboxParticipated($q: String!, $endCursor: String) {
+  search(query: $q, type: ISSUE, first: 100, after: $endCursor) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      ... on PullRequest {
+        number
+        repository {
+          nameWithOwner
+        }
+      }
+      ... on Issue {
+        number
+        repository {
+          nameWithOwner
+        }
+      }
+    }
+  }
+}

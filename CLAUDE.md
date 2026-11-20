@@ -8,6 +8,8 @@ This is a standard single-crate Rust project:
 - `Cargo.toml` and `src/` at the repo root
 - Release binary: `target/release/pr-loop`
 - Skills in `.claude/skills/` for Claude Code integration
+- The `gh-inbox` Claude Code plugin in `plugins/gh-inbox/`; `.claude-plugin/marketplace.json` makes the
+  repo a plugin marketplace that lists it
 
 ## Development Ground Rules
 
@@ -15,6 +17,12 @@ This is a standard single-crate Rust project:
 - **Automated tests MUST NOT talk to real GitHub.** Use dependency injection with test implementations.
 - **Manual testing only** against the designated test repo: `glasser/pr-loop-test-repo`
 - Do NOT interact with any other GitHub repos during development unless explicitly authorized.
+- **Exception: the inbox feature** (`src/inbox/`, `pr-loop inbox`, the hub's inbox poller). It reads the
+  developer's own notifications, so it can't be pointed at the test repo. Manual QA of it may read
+  (never write) the developer's own account: notifications, the timelines of PRs/issues those
+  notifications are about, and search. Never mark anything read or Done, and never put real titles,
+  logins or repo names from that account into fixtures, tests, docs or commit messages. Test data for
+  the inbox is synthetic (`acme/widgets`, `alice`).
 
 ### Testing Requirements
 - High level of automatically-enforced test coverage is required.

@@ -1,0 +1,28 @@
+query InboxReviewRequests {
+  search(query: "is:open is:pr user-review-requested:@me archived:false", type: ISSUE, first: 100) {
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        url
+        updatedAt
+        author {
+          login
+        }
+        repository {
+          nameWithOwner
+        }
+        reviewRequests(first: 50) {
+          nodes {
+            asCodeOwner
+            requestedReviewer {
+              ... on User {
+                login
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

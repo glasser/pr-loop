@@ -1537,10 +1537,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "apollo-compiler",
+ "base64 0.22.1",
  "clap",
  "glob",
  "headless_chrome",
  "libc",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

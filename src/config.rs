@@ -16,6 +16,8 @@ pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub struct Config {
     #[serde(default)]
     pub hub: HubConfig,
+    #[serde(default)]
+    pub inbox: InboxConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -25,7 +27,41 @@ pub struct HubConfig {
     pub port: Option<u16>,
 }
 
+pub const DEFAULT_INBOX_PARTICIPATION_DAYS: u64 = 30;
+
+/// `[inbox]`: the GitHub notifications inbox the hub keeps (src/inbox/).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InboxConfig {
+    /// Whether the hub polls your GitHub notifications at all. Off unless
+    /// you turn it on.
+    pub enabled: Option<bool>,
+    /// Logins of bots that run as ordinary user accounts. Their activity
+    /// alone doesn't earn a thread a place in the inbox. (GitHub Apps are
+    /// recognized by account type and needn't be listed.)
+    pub ignore_bot_logins: Option<Vec<String>>,
+    /// Case-insensitive regex. Comments (and comment-only reviews) matching
+    /// it count as bot activity even when a person posts them, e.g.
+    /// commands addressed to a bot.
+    pub bot_comment_pattern: Option<String>,
+    /// PRs/issues you reviewed or commented on within this many days are in
+    /// the inbox whatever the notification's reason. Default 30.
+    pub participation_days: Option<u64>,
+    /// Where the cache file goes, instead of
+    /// `$XDG_CACHE_HOME/claude-statusline/gh-inbox.json`.
+    pub cache_path: Option<String>,
+}
+
 impl Config {
+    pub fn inbox_enabled(&self) -> bool {
+        self.inbox.enabled.unwrap_or(false)
+    }
+    pub fn inbox_ignore_bot_logins(&self) -> Vec<String> {
+        self.inbox.ignore_bot_logins.clone().unwrap_or_default()
+    }
+    pub fn inbox_participation_days(&self) -> u64 {
+        self.inbox.participation_days.unwrap_or(DEFAULT_INBOX_PARTICIPATION_DAYS)
+    }
     /// Addresses the hub should bind on (after applying defaults).
     pub fn hub_binds(&self) -> Vec<String> {
         bind_or_default(self.hub.bind.as_ref())
@@ -128,6 +164,42 @@ bind = []
 "#,
         );
         assert_eq!(c.hub_binds(), vec!["127.0.0.1".to_string()]);
+    }
+
+    #[test]
+    fn inbox_defaults_are_off_and_generic() {
+        let c = Config::default();
+        assert!(!c.inbox_enabled());
+        assert!(c.inbox_ignore_bot_logins().is_empty());
+        assert_eq!(c.inbox.bot_comment_pattern, None);
+        assert_eq!(c.inbox_participation_days(), 30);
+        assert_eq!(c.inbox.cache_path, None);
+    }
+
+    #[test]
+    fn parses_inbox_section() {
+        let c = parse(
+            r#"[inbox]
+enabled = true
+ignore_bot_logins = ["some-machine-user"]
+bot_comment_pattern = '^\s*robot\b'
+participation_days = 14
+cache_path = "~/elsewhere/inbox.json"
+"#,
+        );
+        assert!(c.inbox_enabled());
+        assert_eq!(c.inbox_ignore_bot_logins(), vec!["some-machine-user".to_string()]);
+        assert_eq!(c.inbox.bot_comment_pattern.as_deref(), Some(r"^\s*robot\b"));
+        assert_eq!(c.inbox_participation_days(), 14);
+        assert_eq!(c.inbox.cache_path.as_deref(), Some("~/elsewhere/inbox.json"));
+        // and a hub-only file still parses, inbox off
+        assert!(!parse("[hub]\nport = 1\n").inbox_enabled());
+    }
+
+    #[test]
+    fn unknown_inbox_field_rejected() {
+        let r: Result<Config, _> = toml::from_str("[inbox]\nnonsense = 1\n");
+        assert!(r.is_err());
     }
 
     #[test]

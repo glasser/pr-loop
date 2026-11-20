@@ -14,6 +14,7 @@ mod gh_actions;
 mod git;
 mod github;
 mod hub;
+mod inbox;
 mod loops;
 #[cfg(test)]
 mod graphql_validation;
@@ -31,7 +32,7 @@ use circleci::{
     RealCircleCiClient,
 };
 use clap::Parser;
-use cli::{Cli, Command, ViewStateAction};
+use cli::{Cli, Command, InboxAction, ViewStateAction};
 use commit_edits::{CommitEditsClient, RealCommitEditsClient};
 use credentials::{CredentialProvider, Credentials, RealCredentialProvider};
 use git::{GitClient, RealGitClient};
@@ -73,7 +74,7 @@ fn main() {
                 } else {
                     cfg.hub_binds()
                 };
-                hub::run(&resolved_binds, resolved_port)
+                hub::run(&resolved_binds, resolved_port, &cfg)
             };
             if let Err(e) = result {
                 eprintln!("Error: {}", e);
@@ -130,6 +131,13 @@ fn main() {
         }
         Some(Command::Statusline) => {
             run_statusline();
+            return;
+        }
+        Some(Command::Inbox { json, action }) => {
+            if let Err(e) = run_inbox_command(action.as_ref(), *json) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
             return;
         }
         Some(Command::Config { action }) => {
@@ -389,6 +397,7 @@ fn main() {
         Some(Command::Hub { .. })
         | Some(Command::Config { .. })
         | Some(Command::CcStatus)
+        | Some(Command::Inbox { .. })
         | Some(Command::Statusline) => {
             // Handled above before setup; unreachable.
             unreachable!();
@@ -565,7 +574,11 @@ fn main() {
 /// (via `gh api`, no extra credentials needed).
 /// `pr-loop statusline`. Must stay fast and must never fail: a non-zero exit
 /// blanks the status line, and so does empty output, which is what we want
-/// when nothing is looping.
+/// when there's nothing to say.
+///
+/// Two segments, either of which may be absent: the GitHub inbox summary
+/// (when `[inbox]` is enabled; read from the cache the hub keeps, never
+/// fetched here), then the running loops.
 ///
 /// Claude Code pipes session JSON on stdin; when it carries a `session_id`,
 /// only that session's loops are shown. Run by hand (no stdin JSON), it
@@ -588,10 +601,98 @@ fn run_statusline() {
         records = loops::filter_for_session(&records, &session_id, claude_pid);
     }
 
-    let port = config::load().hub_port();
+    let cfg = config::load();
+    let inbox_segment = if cfg.inbox_enabled() {
+        inbox::cache_path(&cfg).and_then(|path| inbox::view::statusline_segment(&path, unix_now()))
+    } else {
+        None
+    };
+    let port = cfg.hub_port();
     let link = |owner: &str, repo: &str, n: u64| hub::pr_page_url(port, owner, repo, n);
-    if let Some(line) = loops::format_statusline(&records, Some(&link)) {
+    let loops_segment = loops::format_statusline(&records, Some(&link));
+    if let Some(line) = inbox::view::join_statusline(&[inbox_segment, loops_segment]) {
         println!("{}", line);
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `pr-loop inbox [--json] [refresh|path|poll-once]`.
+fn run_inbox_command(action: Option<&InboxAction>, json: bool) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+    let cfg = config::load();
+    let cache_path = || inbox::cache_path(&cfg).context("no cache path (HOME not set?)");
+    let last_error = |path: &std::path::Path| {
+        std::fs::read_to_string(inbox::error_path(path)).ok().filter(|s| !s.trim().is_empty())
+    };
+    match action {
+        None => {
+            let path = cache_path()?;
+            let error = last_error(&path);
+            let Some(cache) = inbox::read_cache(&path) else {
+                bail!(
+                    "no inbox cache at {}{}.\nSet `enabled = true` under `[inbox]` in {} and restart `pr-loop hub`.",
+                    path.display(),
+                    error.map(|e| format!(" (last error: {})", e.trim())).unwrap_or_default(),
+                    config::config_path().map(|p| p.display().to_string()).unwrap_or_else(|_| "the config file".into()),
+                );
+            };
+            if json {
+                println!("{}", inbox::view::to_json(&cache, error.as_deref()));
+            } else {
+                print!("{}", inbox::view::render(&cache, error.as_deref(), unix_now()));
+            }
+            Ok(())
+        }
+        Some(InboxAction::Path) => {
+            println!("{}", cache_path()?.display());
+            Ok(())
+        }
+        Some(InboxAction::Refresh) => match hub::request_inbox_refresh(cfg.hub_port(), hub::INBOX_REFRESH_CLIENT_TIMEOUT) {
+            hub::InboxRefresh::Refreshed => {
+                println!("Inbox refreshed.");
+                Ok(())
+            }
+            hub::InboxRefresh::Failed => bail!(
+                "the poll failed: {}",
+                cache_path().ok().and_then(|p| last_error(&p)).unwrap_or_else(|| "see the hub's log".into()).trim()
+            ),
+            hub::InboxRefresh::TimedOut => bail!("the hub is still polling; the cache will update when it finishes"),
+            hub::InboxRefresh::Disabled => bail!(
+                "the hub isn't keeping an inbox. Set `enabled = true` under `[inbox]` in the config file and restart `pr-loop hub`."
+            ),
+            hub::InboxRefresh::Unreachable(why) => bail!("could not reach `pr-loop hub`: {}", why),
+        },
+        Some(InboxAction::PollOnce { cache_path, cycles }) => {
+            let mut settings = inbox::poller::Settings::from_config(&cfg)?;
+            settings.cache_path = cache_path.clone();
+            let client = inbox::client::RealInboxClient::new()?;
+            let mut state = inbox::poller::State::from_cache(inbox::read_cache(cache_path));
+            let mut before = client.call_counts();
+            for cycle in 0..*cycles {
+                if cycle > 0 {
+                    thread::sleep(Duration::from_secs(state.poll_interval()));
+                }
+                let started = std::time::Instant::now();
+                let mode = inbox::poller::poll(&mut state, &client, &settings, unix_now(), false)?;
+                let after = client.call_counts();
+                eprintln!(
+                    "{:?} cycle in {:.1}s: {} REST + {} GraphQL requests, {} free (304)",
+                    mode,
+                    started.elapsed().as_secs_f64(),
+                    after.rest - before.rest,
+                    after.graphql - before.graphql,
+                    after.not_modified - before.not_modified
+                );
+                before = after;
+            }
+            Ok(())
+        }
     }
 }
 
