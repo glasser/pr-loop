@@ -50,6 +50,22 @@ pub fn is_claude_body(body: &str) -> bool {
 pub const PAPERCLIP_SHORTCODE: &str = ":paperclip:";
 pub const PAPERCLIP_EMOJI: &str = "📎";
 
+/// Whether a comment body contains a GitHub suggested change (a fenced
+/// ```` ```suggestion ```` block).
+pub fn has_suggestion_block(body: &str) -> bool {
+    body.lines().any(|line| {
+        let line = line.trim_start();
+        let fence = line.trim_start_matches(['`', '~']);
+        line.len() - fence.len() >= 3 && fence.trim_end() == "suggestion"
+    })
+}
+
+/// What the agent is told under a comment that carries a suggested change.
+pub const SUGGESTION_NOTE: &str = "This comment contains a ```suggestion block. Treat it as a \
+suggestion, not a patch to paste blindly: evaluate it, and apply it if it's right. You may \
+tweak it (fix a typo, a bug, a missed spot elsewhere), but if your change differs from the \
+suggestion in any way, say exactly what you changed and why in your reply.";
+
 impl ReviewThread {
     /// Returns the last comment in the thread.
     pub fn last_comment(&self) -> Option<&ThreadComment> {
@@ -594,6 +610,17 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Comment not found: {}", comment_id))
         }
+    }
+
+    #[test]
+    fn detects_suggestion_blocks() {
+        assert!(has_suggestion_block("```suggestion\nlet x = 1;\n```"));
+        assert!(has_suggestion_block("Maybe:\r\n  ````suggestion \r\nfoo\r\n````"));
+        assert!(has_suggestion_block("~~~suggestion\nfoo\n~~~"));
+        assert!(!has_suggestion_block("I have a suggestion: rename this"));
+        assert!(!has_suggestion_block("```rust\nlet suggestion = 1;\n```"));
+        assert!(!has_suggestion_block("``suggestion"));
+        assert!(!has_suggestion_block("```suggestions\nfoo\n```"));
     }
 
     fn make_comment(author: &str, body: &str) -> ThreadComment {

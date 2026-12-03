@@ -35,6 +35,14 @@ git push --force-with-lease
 
 Beyond applying the text verbatim, treat the diff between the old and new message as a style cue — line width, tone, tense, level of detail — and carry it forward to commit messages you write yourself for the rest of this session, without waiting to be told explicitly.
 
+## Suggested Changes
+
+A review comment may contain a GitHub suggested change (a ```` ```suggestion ```` block). Treat it as a *suggestion*, like any other comment — not a patch to paste blindly:
+
+- Evaluate it. If it's right, apply it (as a normal commit; don't use GitHub's "commit suggestion").
+- You may improve it — fix a typo or a bug in it, or apply the same change somewhere it missed. But if what you commit differs from the suggestion in any way, your reply must say exactly what you changed and why.
+- If you think it's wrong, don't apply it; reply explaining why.
+
 ## Interim Acknowledgments
 
 As soon as you've formed an initial thought on a comment but still need to do more research or work before you can actually address it, post a quick interim reply:

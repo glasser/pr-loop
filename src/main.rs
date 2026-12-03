@@ -843,6 +843,7 @@ fn print_recommendation(
                     for line in comment.body.lines() {
                         println!("> {}", line);
                     }
+                    print_suggestion_note(comment);
                     println!();
                 }
 
@@ -968,7 +969,16 @@ fn print_newer_comments(comments: &[threads::ThreadComment], thread_id: &str) {
         for line in comment.body.lines() {
             println!("> {}", line);
         }
+        print_suggestion_note(comment);
         println!();
+    }
+}
+
+/// Under a human comment carrying a ```suggestion block, says how to treat it.
+fn print_suggestion_note(comment: &threads::ThreadComment) {
+    if !threads::is_claude_body(&comment.body) && threads::has_suggestion_block(&comment.body) {
+        println!();
+        println!("⚠ {}", threads::SUGGESTION_NOTE);
     }
 }
 
