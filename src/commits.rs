@@ -204,11 +204,7 @@ fn fetch_pr_info_from_graphql(owner: &str, repo: &str, pr_number: u64) -> Result
         if url.is_none() {
             url = pr.url;
         }
-        state = match pr.state.as_deref() {
-            Some("MERGED") => PrState::Merged,
-            Some("CLOSED") => PrState::Closed,
-            _ => PrState::Open,
-        };
+        state = crate::github::parse_pr_state(pr.state.as_deref().unwrap_or(""));
         is_draft = pr.is_draft;
         is_in_merge_queue = pr.is_in_merge_queue;
         let connection = pr.commits;

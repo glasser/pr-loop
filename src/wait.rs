@@ -4,6 +4,7 @@
 use crate::checks::{CheckStatus, ChecksClient, ChecksSummary};
 use crate::commit_edits::CommitEditsClient;
 use crate::git::GitClient;
+use crate::github::{PrState, PrStateClient};
 use crate::threads::{ThreadsClient, CLAUDE_MARKER};
 use anyhow::Result;
 use std::collections::HashSet;
@@ -132,6 +133,45 @@ pub enum WaitResult {
     Happy,
     /// Timeout reached
     Timeout,
+    /// The PR was merged or closed (and `--allow-closed` wasn't given)
+    Closed(PrState),
+}
+
+/// The PR's state if it's merged or closed and that should end the loop.
+/// A failed lookup counts as open: a blip shouldn't end a loop.
+pub fn closed_state(
+    state_client: &dyn PrStateClient,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    allow_closed: bool,
+) -> Option<PrState> {
+    if allow_closed {
+        return None;
+    }
+    match state_client.fetch_pr_state(owner, repo, pr_number) {
+        Ok(PrState::Open) | Err(_) => None,
+        Ok(state) => Some(state),
+    }
+}
+
+/// What the agent running the loop is told when the PR is no longer open.
+pub fn closed_pr_message(owner: &str, repo: &str, pr_number: u64, state: PrState) -> String {
+    let (heading, what) = match state {
+        PrState::Merged => ("PR MERGED", "has been merged"),
+        _ => ("PR CLOSED", "has been closed without being merged"),
+    };
+    format!(
+        "# PR Analysis: {owner}/{repo}#{pr_number}
+
+## {heading}: stop looping
+
+This PR {what}. There's nothing left for the loop to do, and the user is almost certainly done with it: stop looping on this PR and tell the user it {short}.
+
+Only if the user has clearly and explicitly said they want to keep looping on this PR even though it {short}, rerun with `--allow-closed`.
+",
+        short = if state == PrState::Merged { "merged" } else { "was closed" },
+    )
 }
 
 /// Summarized PR status for printing during wait polling.
@@ -172,6 +212,7 @@ pub fn wait_until_actionable(
     checks_client: &dyn ChecksClient,
     threads_client: &dyn ThreadsClient,
     commit_edits_client: &dyn CommitEditsClient,
+    state_client: &dyn PrStateClient,
     owner: &str,
     repo: &str,
     pr_number: u64,
@@ -180,12 +221,16 @@ pub fn wait_until_actionable(
     timeout_secs: u64,
     poll_interval_secs: u64,
     my_login: &str,
+    allow_closed: bool,
 ) -> Result<WaitResult> {
     let start = Instant::now();
     let timeout = Duration::from_secs(timeout_secs);
     let poll_interval = Duration::from_secs(poll_interval_secs);
 
     // Check immediately first
+    if let Some(state) = closed_state(state_client, owner, repo, pr_number, allow_closed) {
+        return Ok(WaitResult::Closed(state));
+    }
     let snapshot = capture_snapshot(
         checks_client,
         threads_client,
@@ -217,6 +262,9 @@ pub fn wait_until_actionable(
 
         thread::sleep(poll_interval);
 
+        if let Some(state) = closed_state(state_client, owner, repo, pr_number, allow_closed) {
+            return Ok(WaitResult::Closed(state));
+        }
         let snapshot = capture_snapshot(
             checks_client,
             threads_client,
@@ -247,6 +295,7 @@ pub fn wait_until_actionable_or_happy(
     checks_client: &dyn ChecksClient,
     threads_client: &dyn ThreadsClient,
     commit_edits_client: &dyn CommitEditsClient,
+    state_client: &dyn PrStateClient,
     git_client: &dyn GitClient,
     owner: &str,
     repo: &str,
@@ -257,6 +306,7 @@ pub fn wait_until_actionable_or_happy(
     poll_interval_secs: u64,
     min_wait_after_push_secs: u64,
     my_login: &str,
+    allow_closed: bool,
 ) -> Result<WaitResult> {
     let start = Instant::now();
     let timeout = Duration::from_secs(timeout_secs);
@@ -273,6 +323,9 @@ pub fn wait_until_actionable_or_happy(
             return Ok(WaitResult::Timeout);
         }
 
+        if let Some(state) = closed_state(state_client, owner, repo, pr_number, allow_closed) {
+            return Ok(WaitResult::Closed(state));
+        }
         let snapshot = capture_snapshot(
             checks_client,
             threads_client,
@@ -346,6 +399,96 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Comment not found: {}", comment_id))
         }
+    }
+
+    /// Answers each `fetch_pr_state` with the next state in line (the last
+    /// one repeats); `None` stands for a failed lookup.
+    struct TestPrStateClient {
+        states: std::sync::Mutex<Vec<Option<PrState>>>,
+    }
+
+    impl TestPrStateClient {
+        fn new(states: &[Option<PrState>]) -> Self {
+            Self { states: std::sync::Mutex::new(states.to_vec()) }
+        }
+    }
+
+    impl PrStateClient for TestPrStateClient {
+        fn fetch_pr_state(&self, _owner: &str, _repo: &str, _pr: u64) -> Result<PrState> {
+            let mut states = self.states.lock().unwrap();
+            let next = if states.len() > 1 { states.remove(0) } else { states[0] };
+            next.ok_or_else(|| anyhow::anyhow!("gh blew up"))
+        }
+    }
+
+    struct OldCommitGitClient;
+
+    impl GitClient for OldCommitGitClient {
+        fn get_last_commit_time(&self) -> Result<SystemTime> {
+            Ok(SystemTime::UNIX_EPOCH)
+        }
+        fn get_head_hash_at(&self, _dir: &std::path::Path) -> Result<String> {
+            Ok("abc".into())
+        }
+        fn reword_commit(&self, _sha: &str, _new_message: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs both wait modes against a quiet PR (CI pending, no threads: never
+    /// actionable, never happy) whose state goes through `states`.
+    fn wait_both(states: &[Option<PrState>], allow_closed: bool, timeout: u64) -> (WaitResult, WaitResult) {
+        let checks = TestChecksClient { checks: vec![make_check("ci", CheckStatus::Pending)] };
+        let threads = TestThreadsClient { threads: vec![] };
+        let edits = TestCommitEditsClient::default();
+        let a = wait_until_actionable(
+            &checks, &threads, &edits, &TestPrStateClient::new(states),
+            "o", "r", 1, &[], &[], timeout, 0, "me", allow_closed,
+        )
+        .unwrap();
+        let b = wait_until_actionable_or_happy(
+            &checks, &threads, &edits, &TestPrStateClient::new(states), &OldCommitGitClient,
+            "o", "r", 1, &[], &[], timeout, 0, 0, "me", allow_closed,
+        )
+        .unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn wait_stops_when_pr_is_already_merged_or_closed() {
+        for state in [PrState::Merged, PrState::Closed] {
+            let (a, b) = wait_both(&[Some(state)], false, 60);
+            assert_eq!(a, WaitResult::Closed(state));
+            assert_eq!(b, WaitResult::Closed(state));
+        }
+    }
+
+    #[test]
+    fn wait_stops_when_pr_gets_merged_while_waiting() {
+        let states = [Some(PrState::Open), None, Some(PrState::Open), Some(PrState::Merged)];
+        let (a, b) = wait_both(&states, false, 60);
+        assert_eq!(a, WaitResult::Closed(PrState::Merged));
+        assert_eq!(b, WaitResult::Closed(PrState::Merged));
+    }
+
+    #[test]
+    fn wait_ignores_merge_with_allow_closed() {
+        let (a, b) = wait_both(&[Some(PrState::Merged)], true, 0);
+        assert_eq!(a, WaitResult::Timeout);
+        assert_eq!(b, WaitResult::Timeout);
+    }
+
+    #[test]
+    fn closed_pr_message_says_to_stop_and_mentions_the_flag() {
+        let m = closed_pr_message("acme", "widgets", 7, PrState::Merged);
+        assert!(m.contains("acme/widgets#7"), "{m}");
+        assert!(m.contains("PR MERGED: stop looping"), "{m}");
+        assert!(m.contains("tell the user it merged."), "{m}");
+        assert!(m.contains("--allow-closed"), "{m}");
+        let m = closed_pr_message("acme", "widgets", 7, PrState::Closed);
+        assert!(m.contains("PR CLOSED: stop looping"), "{m}");
+        assert!(m.contains("closed without being merged"), "{m}");
+        assert!(m.contains("--allow-closed"), "{m}");
     }
 
     fn make_check(name: &str, status: CheckStatus) -> Check {

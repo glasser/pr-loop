@@ -39,7 +39,7 @@ use credentials::{CredentialProvider, Credentials, RealCredentialProvider};
 use git::{GitClient, RealGitClient};
 use github::{
     resolve_pr_context, GitHubClient, MergeableClient, MergeableStatus, PrContext,
-    RealGitHubClient, RealMergeableClient,
+    RealGitHubClient, RealMergeableClient, RealPrStateClient,
 };
 use pr::{has_status_block, remove_status_block, update_body_with_status, PrClient, RealPrClient};
 use reply::{format_claude_message, should_post_as_in_progress, RealReplyClient, ReplyClient};
@@ -51,7 +51,10 @@ use view_state::{
     filter_by_extensions, plan_set, paths_needing_mark_unviewed, paths_needing_mark_viewed,
     RealViewStateClient, ViewStateClient, ViewStateFile,
 };
-use wait::{capture_snapshot, wait_until_actionable, wait_until_actionable_or_happy, WaitResult};
+use wait::{
+    capture_snapshot, closed_pr_message, closed_state, wait_until_actionable,
+    wait_until_actionable_or_happy, WaitResult,
+};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -221,12 +224,38 @@ fn main() {
     // Initialize PR client for status operations
     let pr_client = RealPrClient;
 
+    // The main loop command has nothing to do on a merged or closed PR, and
+    // the user is almost certainly done with it: say so and stop, before the
+    // --maintain-status draft check below (a merged PR is never a draft).
+    let state_client = RealPrStateClient;
+    if cli.command.is_none() {
+        if let Some(state) = closed_state(
+            &state_client,
+            &pr_context.owner,
+            &pr_context.repo,
+            pr_context.pr_number,
+            cli.allow_closed,
+        ) {
+            print!(
+                "{}",
+                closed_pr_message(&pr_context.owner, &pr_context.repo, pr_context.pr_number, state)
+            );
+            return;
+        }
+    }
+
     // If --maintain-status is set, check draft mode first
     if cli.maintain_status {
         match pr_client.is_draft(&pr_context.owner, &pr_context.repo, pr_context.pr_number) {
             Ok(true) => {
                 // Good, PR is in draft mode
             }
+            // A merged or closed PR can't be a draft, and isn't in review
+            // anyway: with --allow-closed, keep its status block up to date.
+            Ok(false)
+                if cli.allow_closed
+                    && closed_state(&state_client, &pr_context.owner, &pr_context.repo, pr_context.pr_number, false)
+                        .is_some() => {}
             Ok(false) => {
                 eprintln!("Error: --maintain-status requires the PR to be in draft mode.");
                 eprintln!("It's not polite to iterate with an AI on a non-draft PR!");
@@ -429,6 +458,7 @@ fn main() {
                     &checks_client,
                     &threads_client,
                     &commit_edits_client,
+                    &state_client,
                     &pr_context.owner,
                     &pr_context.repo,
                     pr_context.pr_number,
@@ -437,6 +467,7 @@ fn main() {
                     cli.timeout,
                     cli.poll_interval,
                     &my_login,
+                    cli.allow_closed,
                 );
                 drop(loop_guard);
                 match result {
@@ -446,6 +477,13 @@ fn main() {
                     Ok(WaitResult::Happy) => {
                         // Should not happen with wait_until_actionable
                         eprintln!("PR is happy.");
+                    }
+                    Ok(WaitResult::Closed(state)) => {
+                        print!(
+                            "{}",
+                            closed_pr_message(&pr_context.owner, &pr_context.repo, pr_context.pr_number, state)
+                        );
+                        return;
                     }
                     Ok(WaitResult::Timeout) => {
                         eprintln!("Timeout reached without PR becoming actionable.");
@@ -465,6 +503,7 @@ fn main() {
                     &checks_client,
                     &threads_client,
                     &commit_edits_client,
+                    &state_client,
                     &git_client,
                     &pr_context.owner,
                     &pr_context.repo,
@@ -475,6 +514,7 @@ fn main() {
                     cli.poll_interval,
                     cli.min_wait_after_push,
                     &my_login,
+                    cli.allow_closed,
                 );
                 drop(loop_guard);
                 match result {
@@ -484,6 +524,13 @@ fn main() {
                     Ok(WaitResult::Happy) => {
                         eprintln!("PR is happy (CI passing, no comments).");
                         std::process::exit(0);
+                    }
+                    Ok(WaitResult::Closed(state)) => {
+                        print!(
+                            "{}",
+                            closed_pr_message(&pr_context.owner, &pr_context.repo, pr_context.pr_number, state)
+                        );
+                        return;
                     }
                     Ok(WaitResult::Timeout) => {
                         eprintln!("Timeout reached.");

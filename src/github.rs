@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::process::Command;
+pub use crate::commits::PrState;
 
 /// Context about the current repository and PR.
 #[derive(Debug, Clone)]
@@ -193,6 +194,54 @@ fn fetch_mergeable_status_from_gh(
         "CONFLICTING" => MergeableStatus::Conflicting,
         _ => MergeableStatus::Unknown,
     })
+}
+
+/// Trait for fetching whether a PR is open, merged or closed, allowing test
+/// implementations.
+pub trait PrStateClient {
+    fn fetch_pr_state(&self, owner: &str, repo: &str, pr_number: u64) -> Result<PrState>;
+}
+
+/// Real client that uses `gh pr view`.
+pub struct RealPrStateClient;
+
+impl PrStateClient for RealPrStateClient {
+    fn fetch_pr_state(&self, owner: &str, repo: &str, pr_number: u64) -> Result<PrState> {
+        let output = Command::new("gh")
+            .args([
+                "pr",
+                "view",
+                &pr_number.to_string(),
+                "--repo",
+                &format!("{}/{}", owner, repo),
+                "--json",
+                "state",
+            ])
+            .output()
+            .context("Failed to run 'gh pr view'")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("Failed to fetch PR state: {}", stderr.trim());
+        }
+
+        #[derive(Deserialize)]
+        struct StateOnly {
+            state: String,
+        }
+        let view: StateOnly =
+            serde_json::from_slice(&output.stdout).context("Failed to parse gh pr view output")?;
+        Ok(parse_pr_state(&view.state))
+    }
+}
+
+/// GitHub's `PullRequest.state` (`OPEN`, `CLOSED`, `MERGED`).
+pub fn parse_pr_state(state: &str) -> PrState {
+    match state {
+        "MERGED" => PrState::Merged,
+        "CLOSED" => PrState::Closed,
+        _ => PrState::Open,
+    }
 }
 
 /// Resolve PR context from CLI args and/or auto-detection.

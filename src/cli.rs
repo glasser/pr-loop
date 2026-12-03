@@ -46,6 +46,11 @@ pub struct Cli {
     #[arg(long, default_value = "30")]
     pub min_wait_after_push: u64,
 
+    /// Keep looping even if the PR has been merged or closed. Without this, the main command
+    /// (and the wait modes) stop as soon as they see the PR is no longer open.
+    #[arg(long)]
+    pub allow_closed: bool,
+
     /// Maintain a status block in the PR description indicating LLM iteration is in progress.
     /// Requires the PR to be in draft mode.
     #[arg(long)]
@@ -502,6 +507,12 @@ mod tests {
         ]);
         assert!(cli.wait_until_actionable_or_happy);
         assert_eq!(cli.min_wait_after_push, 60);
+    }
+
+    #[test]
+    fn parse_allow_closed() {
+        assert!(!Cli::parse_from(["pr-loop", "--wait-until-actionable"]).allow_closed);
+        assert!(Cli::parse_from(["pr-loop", "--wait-until-actionable", "--allow-closed"]).allow_closed);
     }
 
     #[test]
