@@ -344,12 +344,27 @@
     background: var(--bg);
   }
   #commits-panel h2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin: 0 0 8px 0;
     font-size: 13px;
     font-weight: 600;
     color: var(--muted);
     text-transform: uppercase;
     letter-spacing: 0.05em;
+  }
+  #open-all-commits {
+    font-size: 11px;
+    font-weight: normal;
+    text-transform: none;
+    letter-spacing: normal;
+    padding: 1px 8px;
+  }
+  #open-commits-notice {
+    font-size: 12px;
+    color: var(--danger-fg);
+    margin-bottom: 8px;
   }
   .commit {
     padding: 8px 0;
@@ -1706,8 +1721,31 @@ function CleanThreadsPrompt({ count, onCleaned }) {
   `;
 }
 
+// Opens every commit in its own tab, oldest first (the page lists them newest
+// on top, so that's bottom to top). Browsers only let a page open tabs while
+// handling a click, so they're all opened right here, synchronously. Returns
+// how many the browser refused (a pop-up blocker may allow only the first).
+function openAllCommits(commits) {
+  const urls = commits
+    .map(c => String(c.url || ''))
+    .filter(u => u.startsWith('https://github.com/'))
+    .reverse();
+  let blocked = 0;
+  for (const url of urls) {
+    const w = window.open(url, '_blank');
+    if (w) {
+      try { w.opener = null; } catch (_) {}
+    } else {
+      blocked += 1;
+    }
+  }
+  return blocked ? `⚠ Your browser blocked ${blocked} of ${urls.length} tabs. Allow pop-ups for this page, then try again.` : '';
+}
+
 function App() {
   const [data, setData] = useState(null);
+  // Why the last "open all" on the commits didn't open everything.
+  const [openCommitsNotice, setOpenCommitsNotice] = useState('');
   const [failures, setFailures] = useState(0);
   // Commits present on first data load — anything seen after is "new".
   const seenCommitShas = useRef(null);
@@ -1890,7 +1928,15 @@ function App() {
                 </div>`}
         </div>
         <div id="commits-panel">
-          <h2>Commits</h2>
+          <h2>
+            Commits
+            ${(data.commits || []).length > 0 && html`<button
+              id="open-all-commits"
+              title="Open every commit in its own tab, oldest first"
+              onClick=${() => setOpenCommitsNotice(openAllCommits(data.commits))}
+            >open all</button>`}
+          </h2>
+          ${openCommitsNotice && html`<div id="open-commits-notice">${openCommitsNotice}</div>`}
           ${orphanedEdit && html`
             <div class="orphaned-edit">
               <span class="label">⚠ The commit you were rewording (${orphanedEdit.abbreviatedSha}) changed underneath you — likely rewritten or split by Claude — so the editor closed. Your draft wasn't lost; copy what you need below:</span>

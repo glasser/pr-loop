@@ -161,6 +161,56 @@ fn one_commit_state(message_body: &str) -> State {
     }
 }
 
+/// `open all` on the commits panel opens every commit, oldest first (the
+/// panel lists them newest on top, so bottom to top), all from the one click.
+/// As in the inbox test, `window.open` is replaced with a recorder.
+#[test]
+fn open_all_commits_opens_oldest_first_in_one_click() {
+    let mut state = one_commit_state("");
+    let template = state.commits[0].clone();
+    // newest first, as the hub stores them
+    state.commits = ["c3", "c2", "c1"]
+        .iter()
+        .map(|sha| CommitDto {
+            sha: sha.to_string(),
+            url: format!("https://github.com/glasser/pr-loop-test-repo/pull/1/commits/{sha}"),
+            ..template.clone()
+        })
+        .collect();
+    let base = start_test_server(state);
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &base, "#open-all-commits");
+
+    tab.evaluate(
+        "window.__opened = []; window.__allow = true;
+         window.open = (url, target) => { window.__opened.push([url, target, window.__inClick === true]);
+                                          return window.__allow ? {} : null; };
+         const b = document.getElementById('open-all-commits');
+         b.addEventListener('click', () => { window.__inClick = true; }, true);
+         b.addEventListener('click', () => { window.__inClick = false; });",
+        false,
+    )
+    .expect("stub window.open");
+    tab.find_element("#open-all-commits").expect("open all").click().expect("click");
+    wait_for_js(&tab, "window.__opened.length > 0");
+    let url = |sha: &str| format!("https://github.com/glasser/pr-loop-test-repo/pull/1/commits/{sha}");
+    assert_eq!(
+        js_json(&tab, "window.__opened"),
+        serde_json::json!([[url("c1"), "_blank", true], [url("c2"), "_blank", true], [url("c3"), "_blank", true]])
+    );
+    assert_eq!(js_json(&tab, "document.getElementById('open-commits-notice')"), serde_json::Value::Null);
+
+    // A pop-up blocker: say what happened.
+    tab.evaluate("window.__opened = []; window.__allow = false;", false).expect("evaluate");
+    tab.find_element("#open-all-commits").expect("open all").click().expect("click");
+    wait_for_js(&tab, "document.getElementById('open-commits-notice') !== null");
+    assert_eq!(
+        js_string(&tab, "document.getElementById('open-commits-notice').textContent"),
+        "⚠ Your browser blocked 3 of 3 tabs. Allow pop-ups for this page, then try again."
+    );
+}
+
 /// Fast, no-browser check that every asset `index.html` references under
 /// `vendor/` is actually served (and with a sane content type) — the failure
 /// mode being a typo'd path or a route that never got wired up in
