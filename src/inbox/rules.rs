@@ -330,7 +330,15 @@ fn non_empty(s: &str) -> Option<String> {
 /// close by someone else is not news, and neither is a wordless approval.
 /// `None` when nothing on the timeline is worth a line.
 pub fn evaluate_timeline(nodes: &[Value], me: &str, core: bool, bots: &BotRules) -> Option<(Last, Activity)> {
-    let all: Vec<Item> = nodes.iter().filter_map(|n| item_from_node(n, me, core, bots)).collect();
+    let mut all: Vec<Item> = Vec::new();
+    for item in nodes.iter().filter_map(|n| item_from_node(n, me, core, bots)) {
+        // GitHub records a merge as a MergedEvent and then a ClosedEvent: the
+        // close is part of the merge, not news of its own.
+        if item.what == "closed" && all.last().is_some_and(|prev| prev.what == "merged") {
+            continue;
+        }
+        all.push(item);
+    }
     // Anything you did yourself means you've seen the thread up to then,
     // noise or not.
     let me_at = all.iter().rev().find(|i| i.who == me).and_then(|i| non_empty(&i.at));
@@ -391,7 +399,7 @@ pub fn is_hidden_once_shown(t: &Thread) -> bool {
 /// thread's updated_at (or whether its reason is core) changes, or the bot
 /// rules do. (Bump the leading version when the rules in this file change.)
 pub fn last_key(t: &Thread, bots: &BotRules) -> String {
-    format!("p1.{}:{}@{}@{}", bots.fingerprint, t.id, t.updated_at, is_core_reason(&t.reason))
+    format!("p2.{}:{}@{}@{}", bots.fingerprint, t.id, t.updated_at, is_core_reason(&t.reason))
 }
 
 /// The open PRs that request your review personally and not through
@@ -941,17 +949,31 @@ mod tests {
 
     #[test]
     fn merges_and_closes_by_others_only_count_on_core_threads() {
-        let nodes = [comment("alice", "t1", "real"), event("MergedEvent", "bob", "t2"), event("ClosedEvent", "bob", "t3")];
-        let (last, a) = eval(&nodes, false);
-        assert_eq!(last.who, "alice");
-        assert_eq!(a.human_at.as_deref(), Some("t1"));
-        assert_eq!(a.other_at.as_deref(), Some("t3"));
-        let (last, a) = eval(&nodes, true);
-        assert_eq!(last.what, "closed");
-        assert_eq!(a.human_at.as_deref(), Some("t3"));
+        for closer in ["MergedEvent", "ClosedEvent"] {
+            let nodes = [comment("alice", "t1", "real"), event(closer, "bob", "t2")];
+            let (last, a) = eval(&nodes, false);
+            assert_eq!(last.who, "alice");
+            assert_eq!(a.human_at.as_deref(), Some("t1"));
+            assert_eq!(a.other_at.as_deref(), Some("t2"));
+            let (last, a) = eval(&nodes, true);
+            assert_eq!(last.who, "bob");
+            assert_eq!(a.human_at.as_deref(), Some("t2"));
+        }
         // a reopen is news either way
         let (_, a) = eval(&[event("ReopenedEvent", "bob", "t4")], false);
         assert_eq!(a.human_at.as_deref(), Some("t4"));
+    }
+
+    #[test]
+    fn a_merge_is_shown_as_merged_not_as_the_close_that_follows_it() {
+        // GitHub records a merge as a MergedEvent then a ClosedEvent, same second
+        let nodes = [comment("alice", "t1", "lgtm"), event("MergedEvent", "bob", "t2"), event("ClosedEvent", "bob", "t2")];
+        let (last, a) = eval(&nodes, true);
+        assert_eq!((last.who.as_str(), last.what.as_str()), ("bob", "merged"));
+        assert_eq!(a.human_at.as_deref(), Some("t2"));
+        // a close on its own is still a close
+        let (last, _) = eval(&[comment("alice", "t1", "nah"), event("ClosedEvent", "bob", "t2")], true);
+        assert_eq!(last.what, "closed");
     }
 
     #[test]
@@ -1062,7 +1084,7 @@ mod tests {
         let t = thread(notification());
         let none = BotRules::new(&[], None).unwrap();
         let k = last_key(&t, &none);
-        assert!(k.starts_with("p1.") && k.ends_with(":1001@2026-03-01T10:00:00Z@true"), "{k}");
+        assert!(k.starts_with("p2.") && k.ends_with(":1001@2026-03-01T10:00:00Z@true"), "{k}");
         assert_eq!(last_key(&t, &BotRules::new(&[String::new()], Some("")).unwrap()), k);
         let mut t2 = t.clone();
         t2.updated_at = "2026-03-01T10:00:01Z".into();
