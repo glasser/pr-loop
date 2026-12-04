@@ -168,7 +168,7 @@ top of the page shows such a browser a plain "Inbox" link with no counts.
 The check is on the address the request comes from, so a proxy on the same
 machine that forwards outside requests to the hub would defeat it.
 
-Links open the PR with GitHub's notification bar (the one with the Done
+Links open the PR, issue or discussion with GitHub's notification bar (the one with the Done
 button) by adding a `notification_referrer_id` parameter. That parameter is
 unofficial: its format was worked out from GitHub's own links, and it may stop
 working. If it does, the links still open the right page.

@@ -5,20 +5,34 @@
 // GitHub changes it. Worst case the links still open the right page, just
 // without the notification bar.
 //
-// A PR or issue page opened with `?notification_referrer_id=...` shows
-// GitHub's notification bar (with the Done button) above the page. The id is
-// "NT_" + base64 of the MessagePack value
+// A PR, issue or discussion page opened with `?notification_referrer_id=...`
+// shows GitHub's notification bar (with the Done button) above the page. The
+// id is "NT_" + base64 of the MessagePack value
 //
 //     [1, <your user id>, "Repository;<repo id>;Issue;<issue id>"]
+//     [1, <your user id>, "Repository;<repo id>;Discussion;<discussion id>"]
 //
 // where the ids are GitHub's numeric database ids, and a pull request goes by
-// the id of its issue (what `GET /repos/{repo}/issues/{number}` calls `id`).
+// the id of its issue (what `GET /repos/{repo}/issues/{number}` calls `id`; for
+// a discussion, `GET /repos/{repo}/discussions/{number}`). GitHub's own links
+// leave off the base64 padding; it accepts them either way.
 
 use base64::Engine;
 
-/// The referrer id for a PR/issue's notification thread.
-pub fn notification_referrer_id(user_id: u64, repo_id: &str, issue_id: u64) -> String {
-    let subject = format!("Repository;{};Issue;{}", repo_id, issue_id);
+/// What a notification thread is about, by database id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subject {
+    /// A PR (by its issue's id) or an issue.
+    Issue(u64),
+    Discussion(u64),
+}
+
+/// The referrer id for a PR/issue/discussion's notification thread.
+pub fn notification_referrer_id(user_id: u64, repo_id: &str, subject: Subject) -> String {
+    let subject = match subject {
+        Subject::Issue(id) => format!("Repository;{};Issue;{}", repo_id, id),
+        Subject::Discussion(id) => format!("Repository;{};Discussion;{}", repo_id, id),
+    };
     let mut bytes = vec![0x93, 0x01]; // array of 3; the integer 1
     push_uint(&mut bytes, user_id);
     push_str(&mut bytes, subject.as_bytes());
@@ -75,7 +89,7 @@ mod tests {
     fn synthetic_vector() {
         // [1, 12345, "Repository;678;Issue;90123"]: 0x93, 0x01, uint16 12345,
         // fixstr(26), then the string.
-        let id = notification_referrer_id(12345, "678", 90123);
+        let id = notification_referrer_id(12345, "678", Subject::Issue(90123));
         assert_eq!(id, "NT_kwHNMDm6UmVwb3NpdG9yeTs2Nzg7SXNzdWU7OTAxMjM=");
         let bytes = decode(&id);
         assert_eq!(&bytes[..6], &[0x93, 0x01, 0xcd, 0x30, 0x39, 0xa0 | 26]);
@@ -84,8 +98,18 @@ mod tests {
     }
 
     #[test]
+    fn discussions_go_by_their_discussion_id() {
+        let id = notification_referrer_id(12345, "678", Subject::Discussion(90123));
+        let bytes = decode(&id);
+        let subject = b"Repository;678;Discussion;90123";
+        assert_eq!(&bytes[..6], &[0x93, 0x01, 0xcd, 0x30, 0x39, 0xa0 | subject.len() as u8]);
+        assert_eq!(&bytes[6..], subject);
+        assert!(is_referrer_id(&id));
+    }
+
+    #[test]
     fn long_subjects_use_the_16_bit_length_form() {
-        let id = notification_referrer_id(1_000_000, "123456789", 3_000_000_000);
+        let id = notification_referrer_id(1_000_000, "123456789", Subject::Issue(3_000_000_000));
         let bytes = decode(&id);
         let subject = b"Repository;123456789;Issue;3000000000";
         assert_eq!(subject.len(), 37);

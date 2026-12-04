@@ -76,6 +76,9 @@ pub trait InboxClient: Send + Sync {
     /// The database id of a PR/issue's issue.
     fn issue_id(&self, repo: &str, number: &str) -> Result<u64>;
 
+    /// The database id of a discussion.
+    fn discussion_id(&self, repo: &str, number: &str) -> Result<u64>;
+
     /// Open PRs with a review request for you, in the shape of
     /// graphql/operation/inbox_review_requests.graphql's `nodes`.
     fn review_requests(&self) -> Result<Vec<Value>>;
@@ -366,6 +369,14 @@ impl InboxClient for RealInboxClient {
         v.get("id").and_then(Value::as_u64).context("issue: no id")
     }
 
+    fn discussion_id(&self, repo: &str, number: &str) -> Result<u64> {
+        let v: Value = self
+            .get("discussion", &self.url(&format!("repos/{}/discussions/{}", repo, number)))?
+            .json()
+            .context("discussion: bad JSON")?;
+        v.get("id").and_then(Value::as_u64).context("discussion: no id")
+    }
+
     fn review_requests(&self) -> Result<Vec<Value>> {
         let mut data = self.graphql("review search", REVIEW_REQUESTS_QUERY, json!({}))?;
         match data["search"]["nodes"].take() {
@@ -402,6 +413,7 @@ pub mod fake {
         /// keyed "owner/name#123"
         pub timelines: HashMap<String, Vec<Value>>,
         pub issue_ids: HashMap<String, u64>,
+        pub discussion_ids: HashMap<String, u64>,
         pub reviews: Vec<Value>,
         /// Calls that fail: a call's log line, or its first word.
         pub failing: HashSet<String>,
@@ -424,6 +436,7 @@ pub mod fake {
                     participated: Vec::new(),
                     timelines: HashMap::new(),
                     issue_ids: HashMap::new(),
+                    discussion_ids: HashMap::new(),
                     reviews: Vec::new(),
                     failing: HashSet::new(),
                     calls: Vec::new(),
@@ -500,6 +513,12 @@ pub mod fake {
             let key = format!("{}#{}", repo, number);
             let state = self.call(format!("issue_id {}", key))?;
             state.issue_ids.get(&key).copied().context("issue: HTTP 404")
+        }
+
+        fn discussion_id(&self, repo: &str, number: &str) -> Result<u64> {
+            let key = format!("{}#{}", repo, number);
+            let state = self.call(format!("discussion_id {}", key))?;
+            state.discussion_ids.get(&key).copied().context("discussion: HTTP 404")
         }
 
         fn review_requests(&self) -> Result<Vec<Value>> {
@@ -770,14 +789,17 @@ mod tests {
         let (base, seen) = stub(|req, _| {
             if req.url == "/repos/acme/widgets/issues/42" {
                 ok(r#"{"id": 9001, "number": 42}"#)
+            } else if req.url == "/repos/acme/widgets/discussions/43" {
+                ok(r#"{"id": 9002, "number": 43}"#)
             } else {
                 ok(r#"{"data": {"search": {"nodes": [{"number": 5}, {"number": 6}]}}}"#)
             }
         });
         let c = client(&base);
         assert_eq!(c.issue_id("acme/widgets", "42").unwrap(), 9001);
+        assert_eq!(c.discussion_id("acme/widgets", "43").unwrap(), 9002);
         assert_eq!(c.review_requests().unwrap().len(), 2);
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 
     #[test]

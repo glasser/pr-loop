@@ -19,7 +19,7 @@ Run `pr-loop ready` (add `--preserve-claude-threads` if user passed "preserve", 
 3. Validate that:
    - All CI checks are passing (no failures or pending)
    - All review threads are resolved (not just responded to)
-4. Delete resolved review threads where all comments are from Claude (unless `--preserve-claude-threads` is passed)
+4. Delete resolved "pure-Claude" review threads: threads where every comment is from Claude or from the user driving the loop, with nobody else involved (unless `--preserve-claude-threads` is passed)
 5. Remove the LLM iteration status block from the PR description
 6. Mark the PR as ready for review (non-draft)
 
@@ -56,11 +56,11 @@ Marking PR as ready for review...
 
 ## Preserving Pure-Claude Threads (Optional)
 
-When iterating with an LLM, you may end up with review threads where all comments are from Claude (e.g., Claude talking to itself during iterations). These are typically noise for human reviewers, so by default they are deleted.
+When iterating with an LLM, you end up with review threads that are just a conversation between the user and Claude (the user's review comments, Claude's replies, Claude talking to itself during iterations). These are "pure-Claude" threads: not a real collaboration with another person. They are typically noise for human reviewers, so by default they are deleted, including the user's own comments in them.
 
 **If the user specifically requests preservation** (e.g., `/pr-ready preserve`), pass `--preserve-claude-threads` to keep these threads.
 
-By default, all comments in resolved threads where every comment starts with the Claude marker will be deleted. Threads with any non-Claude comments are always preserved.
+By default, all comments in resolved pure-Claude threads are deleted, the user's included. Threads with a comment from anyone other than the user or Claude are always preserved.
 
 ## If Squashing Is Needed
 

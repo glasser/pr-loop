@@ -421,24 +421,35 @@ fn refresh_activity(threads: &mut [Thread], client: &dyn InboxClient, me: &str, 
 }
 
 /// Points a thread's link at its page with GitHub's notification bar, given
-/// its referrer id (which costs one API call the first time: the issue id).
-fn add_notification_link(t: &mut Thread, client: &dyn InboxClient, viewer: &Viewer, issue_ids: &mut HashMap<String, u64>) {
-    if !rules::has_timeline(t) || t.repo_id.is_empty() || t.page.is_empty() {
+/// its referrer id (which costs one API call the first time: the issue's or
+/// discussion's database id).
+fn add_notification_link(t: &mut Thread, client: &dyn InboxClient, viewer: &Viewer, subject_ids: &mut HashMap<String, u64>) {
+    let is_discussion = t.kind == "Discussion" && !t.number.is_empty();
+    if !(rules::has_timeline(t) || is_discussion) || t.repo_id.is_empty() || t.page.is_empty() {
         return;
     }
     if t.referrer.as_deref().is_none_or(|r| !referrer::is_referrer_id(r)) {
+        // (issues, PRs and discussions share one sequence of numbers per repo)
         let key = rules::participation_key(&t.repo, &t.number);
-        let issue_id = match issue_ids.get(&key) {
+        let id = match subject_ids.get(&key) {
             Some(id) => *id,
-            None => match client.issue_id(&t.repo, &t.number) {
-                Ok(id) => {
-                    issue_ids.insert(key, id);
-                    id
+            None => {
+                let fetched = if is_discussion {
+                    client.discussion_id(&t.repo, &t.number)
+                } else {
+                    client.issue_id(&t.repo, &t.number)
+                };
+                match fetched {
+                    Ok(id) => {
+                        subject_ids.insert(key, id);
+                        id
+                    }
+                    Err(_) => return,
                 }
-                Err(_) => return,
-            },
+            }
         };
-        t.referrer = Some(referrer::notification_referrer_id(viewer.id, &t.repo_id, issue_id));
+        let subject = if is_discussion { referrer::Subject::Discussion(id) } else { referrer::Subject::Issue(id) };
+        t.referrer = Some(referrer::notification_referrer_id(viewer.id, &t.repo_id, subject));
     }
     if let Some(r) = &t.referrer {
         t.url = rules::thread_url(&t.page, r, &t.anchor);
@@ -715,7 +726,7 @@ mod tests {
         let mut state = State::default();
         let (cache, _) = cycle(&mut state, &client, &dir, T0);
         let shown = &cache.threads[0];
-        let referrer = referrer::notification_referrer_id(12345, "777", 9001);
+        let referrer = referrer::notification_referrer_id(12345, "777", referrer::Subject::Issue(9001));
         assert_eq!(shown.referrer.as_deref(), Some(referrer.as_str()));
         assert_eq!(shown.url, rules::thread_url("https://github.com/acme/widgets/pull/1", &referrer, ""));
         assert!(shown.url.starts_with("https://github.com/acme/widgets/pull/1?notification_referrer_id=NT_"));
@@ -728,6 +739,28 @@ mod tests {
         client.with(|s| s.modified = false);
         cycle(&mut state, &client, &dir, T0 + 60);
         assert_eq!(count(&client.take_calls(), "issue_id"), 0);
+    }
+
+    #[test]
+    fn discussions_get_notification_links_by_discussion_id() {
+        let dir = tempdir("discussion");
+        let client = FakeInboxClient::new();
+        let mut n = notification("1", 5, "mention", T0 - 500);
+        n["subject"]["type"] = json!("Discussion");
+        n["subject"]["url"] = json!("https://api.github.com/repos/acme/widgets/discussions/5");
+        client.with(|s| {
+            s.notifications.push(FakeNotification { json: n, notified_at: T0 - 500, done: false });
+            s.discussion_ids.insert("acme/widgets#5".into(), 4242);
+        });
+        let mut state = State::default();
+        let (cache, _) = cycle(&mut state, &client, &dir, T0);
+        let referrer = referrer::notification_referrer_id(12345, "777", referrer::Subject::Discussion(4242));
+        assert_eq!(cache.threads[0].referrer.as_deref(), Some(referrer.as_str()));
+        assert_eq!(cache.threads[0].url, rules::thread_url("https://github.com/acme/widgets/discussions/5", &referrer, ""));
+        let calls = client.take_calls();
+        assert_eq!(count(&calls, "discussion_id acme/widgets#5"), 1);
+        assert_eq!(count(&calls, "issue_id"), 0);
+        assert_eq!(count(&calls, "timeline"), 0);
     }
 
     #[test]
