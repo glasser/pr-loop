@@ -46,6 +46,8 @@
   }
   button:hover:not(:disabled) { border-color: var(--accent); }
   button:disabled { opacity: 0.6; cursor: default; }
+  #hub-pill { border-color: var(--accent); background: var(--bg); color: var(--accent); white-space: nowrap; }
+  #hub-pill:hover:not(:disabled) { background: var(--accent); color: var(--bg); }
   .warn { color: var(--danger-fg); font-size: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
   .empty { color: var(--muted); padding: 12px 0; }
   .item {
@@ -72,6 +74,7 @@
     <span class="as-of" id="as-of"></span>
     <button id="open-all" hidden>open all</button>
     <button id="refresh" hidden>refresh</button>
+    <button id="hub-pill" hidden></button>
   </div>
   <div class="warn" id="notice" hidden></div>
   <div class="warn" id="error" hidden></div>
@@ -285,8 +288,65 @@ $('open-all').addEventListener('click', () => {
   show('notice', notice);
 });
 
+// The same pill the PR pages show: "restart" once the pr-loop binary has
+// been rebuilt (so the hub would pick it up), else "reload" once the hub has
+// restarted since this page loaded (so this page may be out of date).
+let firstInstance = null;
+let isRestarting = false;
+
+async function checkHub() {
+  if (isRestarting) return;
+  let v;
+  try {
+    const r = await fetch('/api/hub', { cache: 'no-store' });
+    if (!r.ok) return;
+    v = await r.json();
+  } catch (_) {
+    return;
+  }
+  const instance = str(v.instance);
+  if (firstInstance === null) firstInstance = instance;
+  const pill = $('hub-pill');
+  if (v.updateAvailable === true) {
+    pill.dataset.action = 'restart';
+    pill.textContent = 'pr-loop updated — restart';
+    pill.title = 'pr-loop binary has been rebuilt — click to restart the hub';
+    pill.hidden = false;
+  } else if (instance !== firstInstance) {
+    pill.dataset.action = 'reload';
+    pill.textContent = 'pr-loop restarted — reload page';
+    pill.title = 'the hub restarted since this page loaded — click to reload';
+    pill.hidden = false;
+  } else {
+    pill.hidden = true;
+  }
+}
+
+$('hub-pill').addEventListener('click', async (e) => {
+  const pill = e.currentTarget;
+  if (pill.dataset.action !== 'restart') {
+    location.reload();
+    return;
+  }
+  isRestarting = true;
+  pill.disabled = true;
+  pill.textContent = 'Restarting…';
+  try { await fetch('/api/restart', { method: 'POST', headers: { 'X-Pr-Loop': '1' } }); } catch (_) {}
+  // wait for the new hub to answer, then load the page it serves
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      const r = await fetch('/api/hub', { cache: 'no-store' });
+      if (r.ok && str((await r.json()).instance) !== firstInstance) break;
+    } catch (_) {}
+  }
+  location.reload();
+});
+
 load();
 setInterval(load, REREAD_MS);
+checkHub();
+setInterval(checkHub, REREAD_MS);
 </script>
 </body>
 </html>

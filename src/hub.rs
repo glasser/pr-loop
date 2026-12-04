@@ -33,6 +33,9 @@
 //     never served beyond this machine, whatever addresses the hub binds.
 //   - `GET /api/nav` feeds the strip at the top of every page (`web::HUB_NAV`):
 //     how many PRs are tracked, and, for this machine only, the inbox counts.
+//   - `GET /api/hub` says whether the binary has been rebuilt since the hub
+//     started, and which run of the hub is answering, for the inbox page's
+//     restart / reload pill (the PR pages get the same from their state).
 //
 // Use one stable URL (http://127.0.0.1:10099/) as your bookmark and never
 // chase per-PR processes or ports. With a Tailscale bind address added in
@@ -357,6 +360,17 @@ fn nav_json(shared: &HubShared, peer: Option<std::net::IpAddr>) -> String {
     serde_json::json!({ "prs": prs, "inbox": inbox }).to_string()
 }
 
+/// `GET /api/hub`: whether the binary has been rebuilt since this hub started
+/// (so a restart would pick it up), and this run's instance id (so a page can
+/// tell the hub restarted since it loaded).
+fn hub_json(shared: &HubShared) -> String {
+    serde_json::json!({
+        "updateAvailable": shared.update_available.load(Ordering::Relaxed),
+        "instance": shared.server_instance_id,
+    })
+    .to_string()
+}
+
 const INBOX_HTML: &str = include_str!("web/inbox.html");
 
 /// `GET /inbox`: status and page. The page itself holds nothing from the
@@ -499,6 +513,9 @@ fn handle(mut request: tiny_http::Request, shared: &Arc<HubShared>) -> Result<()
     }
     if method == Method::Get && path == "/api/nav" {
         return respond_json(request, &nav_json(shared, peer), 200);
+    }
+    if method == Method::Get && path == "/api/hub" {
+        return respond_json(request, &hub_json(shared), 200);
     }
 
     // Restart the whole hub (re-exec), e.g. after a rebuild. The same action
@@ -1395,6 +1412,15 @@ mod tests {
     }
 
     #[test]
+    fn hub_json_reports_update_and_instance() {
+        let shared = hub_shared_with_inbox_cache(None);
+        let v = |s: &HubShared| serde_json::from_str::<serde_json::Value>(&hub_json(s)).unwrap();
+        assert_eq!(v(&shared), serde_json::json!({"updateAvailable": false, "instance": "test-instance"}));
+        shared.update_available.store(true, Ordering::Relaxed);
+        assert_eq!(v(&shared)["updateAvailable"], true);
+    }
+
+    #[test]
     fn nav_gives_other_machines_no_inbox_counts() {
         let path = write_sample_cache("hub-nav-remote");
         let shared = hub_shared_with_inbox_cache(Some(path));
@@ -1530,11 +1556,11 @@ mod tests {
         let (port, _tracker, _inbox) = guarded_hub("guard-host");
         let good = format!("Host: 127.0.0.1:{port}");
         let state = format!("{PR}/api/state");
-        let paths = ["/", "/inbox", "/api/inbox", "/api/nav", state.as_str(), "/pr/acme/widgets/99/"];
+        let paths = ["/", "/inbox", "/api/inbox", "/api/nav", "/api/hub", state.as_str(), "/pr/acme/widgets/99/"];
 
         // addressed properly, everything answers (the last path "spawns" an
         // idle tracker; undone below by checking the count first)
-        for path in &paths[..5] {
+        for path in &paths[..6] {
             assert_eq!(raw(port, "GET", path, &[&good], "").0, 200, "{path}");
         }
         for name in ["localhost", "LOCALHOST", "[::1]"] {

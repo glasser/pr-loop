@@ -1297,6 +1297,57 @@ fn open_all_opens_every_thread_link_in_one_click() {
     );
 }
 
+/// The inbox page's restart / reload pill, driven by `/api/hub`. `fetch` is
+/// stubbed for `/api/hub` (to play a rebuilt or restarted hub) and for
+/// `/api/restart` (which would otherwise re-exec the test process).
+#[test]
+fn inbox_page_offers_restart_and_reload() {
+    let base = hub_with_inbox_cache(Some(write_inbox_cache("browser-hub-pill", &sample_inbox())));
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .thread");
+    // the real hub: no rebuild, same run as served the page
+    wait_for_js(&tab, "firstInstance === 'test-instance'");
+    assert_eq!(js_json(&tab, "document.getElementById('hub-pill').hidden"), serde_json::json!(true));
+
+    tab.evaluate(
+        "window.__hub = {updateAvailable: false, instance: 'test-instance'}; window.__posts = [];
+         const realFetch = window.fetch;
+         window.fetch = (url, opts) => {
+           if (url === '/api/hub') return Promise.resolve(new Response(JSON.stringify(window.__hub)));
+           if (url === '/api/restart') {
+             window.__posts.push([url, opts.method, opts.headers['X-Pr-Loop']]);
+             window.__hub = {updateAvailable: false, instance: 'after-restart'};
+             return Promise.resolve(new Response('{}'));
+           }
+           return realFetch(url, opts);
+         };",
+        false,
+    )
+    .expect("stub fetch");
+    let pill = |tab: &Tab| js_json(tab, "(p => [p.hidden, p.textContent])(document.getElementById('hub-pill'))");
+
+    // restarted since the page loaded (by someone else): offer a reload
+    tab.evaluate("window.__hub.instance = 'elsewhere'; checkHub();", false).expect("evaluate");
+    wait_for_js(&tab, "!document.getElementById('hub-pill').hidden");
+    assert_eq!(pill(&tab), serde_json::json!([false, "pr-loop restarted — reload page"]));
+
+    // rebuilt: offer the restart, which wins over the reload
+    tab.evaluate("window.__hub.updateAvailable = true; checkHub();", false).expect("evaluate");
+    wait_for_js(&tab, "document.getElementById('hub-pill').textContent.includes('updated')");
+    assert_eq!(pill(&tab), serde_json::json!([false, "pr-loop updated — restart"]));
+
+    // clicking restarts the hub, waits for the new one, and reloads the page
+    // (it waits at least half a second before reloading, time enough to look)
+    tab.evaluate("window.__notReloaded = true;", false).expect("evaluate");
+    tab.find_element("#hub-pill").expect("pill").click().expect("click");
+    wait_for_js(&tab, "window.__posts.length > 0");
+    assert_eq!(js_json(&tab, "window.__posts"), serde_json::json!([["/api/restart", "POST", "1"]]));
+    assert_eq!(pill(&tab), serde_json::json!([false, "Restarting…"]));
+    wait_for_js(&tab, "window.__notReloaded !== true");
+    tab.wait_for_element("#threads .thread").expect("page came back");
+}
+
 /// The refresh button has the hub poll (here, a real poller thread on the
 /// fake GitHub) and then draws what it found.
 #[test]
