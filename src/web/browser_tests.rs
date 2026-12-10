@@ -1479,7 +1479,7 @@ fn refresh_button_polls_and_shows_the_result() {
     wait_for_js(&tab, "document.querySelectorAll('#reviews .review').length === 1");
     assert_eq!(
         js_string(&tab, "document.querySelector('#reviews .review').textContent"),
-        "Please lookacme/widgets#8 · alice · 2h"
+        "Please look#8 · alice · 2h"
     );
     assert_eq!(js_string(&tab, "document.querySelector('#threads .empty').textContent"), "Nothing here.");
     assert_eq!(js_json(&tab, "document.getElementById('error').hidden"), serde_json::json!(true));
