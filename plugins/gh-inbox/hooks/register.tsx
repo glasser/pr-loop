@@ -128,6 +128,41 @@ function ago(iso: string, now: number): string {
   return `${Math.floor(s / 86400)}d`
 }
 
+// Groups rows by org, then repo, both alphabetical and case-insensitive (as
+// GitHub names are), keeping each group's rows in the order given. An org
+// with one repo becomes one "org/repo" group; an org with several gets a
+// heading and its repos under it. Same shape as the hub's inbox page.
+type RepoGroup<T> = { label: string; items: T[] }
+type OrgGroup<T> = { org: string; repos: RepoGroup<T>[] }
+
+function byLabel(a: string, b: string): number {
+  return a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0
+}
+
+function groupByRepo<T extends { repo: string }>(rows: readonly T[]): OrgGroup<T>[] {
+  const orgs = new Map<string, { org: string; repos: Map<string, RepoGroup<T>> }>()
+  for (const r of rows) {
+    const slash = r.repo.indexOf('/')
+    const org = slash < 0 ? r.repo : r.repo.slice(0, slash)
+    const name = slash < 0 ? '' : r.repo.slice(slash + 1)
+    let o = orgs.get(org.toLowerCase())
+    if (!o) orgs.set(org.toLowerCase(), (o = { org, repos: new Map() }))
+    let g = o.repos.get(name.toLowerCase())
+    if (!g) o.repos.set(name.toLowerCase(), (g = { label: name, items: [] }))
+    g.items.push(r)
+  }
+  return [...orgs.values()]
+    .sort((a, b) => byLabel(a.org, b.org))
+    .map(o => {
+      const repos = [...o.repos.values()].sort((a, b) => byLabel(a.label, b.label))
+      if (repos.length === 1) {
+        const only = repos[0]!
+        return { org: '', repos: [{ label: only.label ? `${o.org}/${only.label}` : o.org, items: only.items }] }
+      }
+      return { org: o.org, repos }
+    })
+}
+
 const REASON: Record<string, string> = {
   author: 'yours',
   comment: 'commented',
@@ -166,6 +201,37 @@ export const register: Register = on => {
     // walk with the arrow keys and press Enter, to open it in the browser.
     const open = (url: string) => () => void openInBrowser($, url)
 
+    // Draws groups from groupByRepo: an org heading (only when it has several
+    // repos), each repo's heading with its own "open all" when it has more
+    // than one link, and its rows indented under it.
+    function grouped<T>(orgs: OrgGroup<T>[], urlOf: (row: T) => string,
+                        row: (item: T, first: boolean) => JSX.Element): JSX.Element[] {
+      let first = true
+      return orgs.map(o => (
+        <Box key={`org-${o.org || o.repos[0]!.label}`} flexDirection="column" marginTop={1}>
+          {o.org && <Text bold color="magenta" wrap="truncate-end">{o.org}</Text>}
+          {o.repos.map(g => (
+            <Box key={`repo-${g.label}`} flexDirection="column" paddingLeft={o.org ? 2 : 0}>
+              <Box flexDirection="row" justifyContent="space-between">
+                <Text bold color="magenta" wrap="truncate-end">{g.label}</Text>
+                {g.items.length > 1 && (
+                  <Button key={`open-${o.org}/${g.label}`} plain dimColor
+                          onPress={() => void openAllInBrowser($, g.items.map(urlOf))}>
+                    open all
+                  </Button>
+                )}
+              </Box>
+              {g.items.map(item => {
+                const el = <Box key={urlOf(item)} paddingLeft={2}>{row(item, first)}</Box>
+                first = false
+                return el
+              })}
+            </Box>
+          ))}
+        </Box>
+      ))
+    }
+
     return (
       <Box flexDirection="column" width={width}>
         <Box flexDirection="row" justifyContent="space-between">
@@ -190,9 +256,9 @@ export const register: Register = on => {
         </Box>
         {v.error && <Text color="red" wrap="truncate-end">⚠ {v.error}</Text>}
         {v.threads.length === 0 && !v.isLoading && <Text dimColor>Nothing here. 🎉</Text>}
-        {v.threads.map((t, i) => (
-          <Box key={`t-${t.id}`} flexDirection="column" marginTop={1}>
-            <Button key={`t-${t.id}`} plain autoFocus={i === 0 ? true : undefined} onPress={open(t.url)}>
+        {grouped(groupByRepo(v.threads), t => t.url, (t, first) => (
+          <Box key={`t-${t.id}`} flexDirection="column">
+            <Button key={`t-${t.id}`} plain autoFocus={first ? true : undefined} onPress={open(t.url)}>
               <Text bold wrap="truncate-end">{t.title}</Text>
             </Button>
             {t.last && (
@@ -204,24 +270,21 @@ export const register: Register = on => {
               </Text>
             )}
             <Text dimColor wrap="truncate-end">
-              {'  '}
-              {t.repo.split('/')[1]}#{t.number} · {REASON[t.reason] ?? 'participating'} · {ago(t.updatedAt, now)}
+              {'  '}#{t.number} · {REASON[t.reason] ?? 'participating'} · {ago(t.updatedAt, now)}
             </Text>
           </Box>
         ))}
         <Box marginTop={1}>
           <Text bold>Review requests {v.reviews.length}</Text>
         </Box>
-        {v.reviews.map((r, i) => (
+        {grouped(groupByRepo(v.reviews), r => r.url, (r, first) => (
           <Box key={`r-${r.repo}-${r.number}`} flexDirection="column">
             <Button key={`r-${r.repo}-${r.number}`} plain
-                    autoFocus={i === 0 && v.threads.length === 0 ? true : undefined} onPress={open(r.url)}>
-              <Text>{'  '}</Text>
+                    autoFocus={first && v.threads.length === 0 ? true : undefined} onPress={open(r.url)}>
               <Text wrap="truncate-end">{r.title}</Text>
             </Button>
             <Text dimColor wrap="truncate-end">
-              {'    '}
-              {r.repo.split('/')[1]}#{r.number} · {r.author} · {ago(r.updatedAt, now)}
+              {'  '}#{r.number} · {r.author} · {ago(r.updatedAt, now)}
             </Text>
           </Box>
         ))}

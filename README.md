@@ -135,7 +135,9 @@ closing. After that it comes back only when a person does something new.
   minutes old.
 - The `gh-inbox` Claude Code plugin in this repo shows the list in a side
   pane, which it gets by running `pr-loop inbox --json` every few seconds.
-  Arrow keys and Enter open a thread in your browser, and `r` refreshes.
+  Like the hub's inbox page, it groups the list by org, then repo. Arrow keys
+  and Enter open a thread in your browser, `o` opens them all, and `r`
+  refreshes. Its tests run with `claude plugin test plugins/gh-inbox`.
   Install it at the prompt of a terminal session:
 
   ```
