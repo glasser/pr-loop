@@ -63,6 +63,13 @@
   .item .who { color: var(--accent); }
   .item .body { color: var(--muted); }
   .item .meta { margin-top: 4px; font-size: 12px; color: var(--muted); }
+  .org { margin: 22px 0 6px; font-size: 15px; font-weight: 600; }
+  .repo { display: flex; align-items: baseline; gap: 8px; margin: 10px 0 6px 12px; font-size: 13px; color: var(--muted); }
+  .repo .name { color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+  .repo.top { margin: 22px 0 6px; font-size: 15px; }
+  .org:first-child, .repo.top:first-child { margin-top: 4px; }
+  .repo button { font-size: 11px; padding: 0 8px; margin-left: auto; }
+  .org-box .group { margin-left: 24px; }
   code { background: var(--thread-bg); padding: 2px 5px; border-radius: 4px; }
 </style>
 </head>
@@ -138,7 +145,7 @@ function threadRow(t) {
     row.append(last);
   }
   const reason = Object.hasOwn(REASON, t.reason) ? REASON[t.reason] : 'participating';
-  row.append(el('div', 'meta', `${str(t.repo)}#${str(t.number)} · ${reason} · ${ago(t.updatedAt)}`));
+  row.append(el('div', 'meta', `#${str(t.number)} · ${reason} · ${ago(t.updatedAt)}`));
   return row;
 }
 
@@ -146,8 +153,59 @@ function reviewRow(r) {
   const row = item(str(r.url));
   row.classList.add('review');
   row.append(el('div', 'title', str(r.title)));
-  row.append(el('div', 'meta', `${str(r.repo)}#${str(r.number)} · ${str(r.author)} · ${ago(r.updatedAt)}`));
+  row.append(el('div', 'meta', `#${str(r.number)} · ${str(r.author)} · ${ago(r.updatedAt)}`));
   return row;
+}
+
+// Rows grouped by org, then repo, both alphabetical (so groups stay put as
+// things update); within a repo, rows keep their order (newest first). An
+// org with one repo gets a single "org/repo" heading; one with several gets
+// an org heading and a heading per repo under it. A repo with more than one
+// linkable row gets its own "open all".
+const byName = (a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: 'base' });
+
+function repoBlock(label, items, rowFn, nested) {
+  const head = el('div', nested ? 'repo' : 'repo top');
+  head.append(el('span', 'name', label), el('span', 'count', String(items.length)));
+  const urls = items.map((r) => str(r.url)).filter((u) => GITHUB_URL.test(u));
+  if (urls.length > 1) {
+    const b = el('button', 'open-repo', 'open all');
+    b.addEventListener('click', () => openAll(urls));
+    head.append(b);
+  }
+  const box = el('div', 'group');
+  box.append(...items.map(rowFn));
+  return [head, box];
+}
+
+// GitHub's org and repo names ignore case, so groups do too; each is labeled
+// the way its first (newest) row spells it.
+function grouped(rows, rowFn) {
+  const orgs = new Map(); // lowercased org -> [label, Map(lowercased repo -> [label, rows])]
+  for (const r of rows) {
+    const repo = str(r.repo);
+    const slash = repo.indexOf('/');
+    const org = slash < 0 ? repo : repo.slice(0, slash);
+    const name = slash < 0 ? '' : repo.slice(slash + 1);
+    if (!orgs.has(org.toLowerCase())) orgs.set(org.toLowerCase(), [org, new Map()]);
+    const repos = orgs.get(org.toLowerCase())[1];
+    if (!repos.has(name.toLowerCase())) repos.set(name.toLowerCase(), [name, []]);
+    repos.get(name.toLowerCase())[1].push(r);
+  }
+  const out = [];
+  for (const [org, repoMap] of [...orgs.values()].sort(byName)) {
+    const repos = [...repoMap.values()].sort(byName);
+    if (repos.length === 1) {
+      const [name, items] = repos[0];
+      out.push(...repoBlock(name ? `${org}/${name}` : org, items, rowFn, false));
+      continue;
+    }
+    const box = el('div', 'org-box');
+    box.append(el('div', 'org', org));
+    for (const [name, items] of repos) box.append(...repoBlock(name, items, rowFn, true));
+    out.push(box);
+  }
+  return out;
 }
 
 function show(id, text) {
@@ -160,7 +218,7 @@ function message(text) {
   return el('div', 'empty', text);
 }
 
-// The links "open all" opens: the ones last drawn.
+// The links the top "open all" opens: the ones last drawn, newest first.
 let threadUrls = [];
 // Why the last "refresh" (or "open all") didn't do what was asked.
 let notice = '';
@@ -196,9 +254,9 @@ function draw(v) {
   $('thread-count').textContent = String(threads.length);
   $('as-of').textContent = `as of ${new Date(v.fetchedAt * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
   $('open-all').hidden = threadUrls.length === 0;
-  $('threads').replaceChildren(...(threads.length ? threads.map(threadRow) : [message('Nothing here.')]));
+  $('threads').replaceChildren(...(threads.length ? grouped(threads, threadRow) : [message('Nothing here.')]));
   $('review-count').textContent = String(reviews.length);
-  $('reviews').replaceChildren(...reviews.map(reviewRow));
+  $('reviews').replaceChildren(...grouped(reviews, reviewRow));
   $('reviews-section').hidden = false;
   document.title = `Inbox ${threads.length}${reviews.length ? ` · ${reviews.length} rev` : ''} · pr-loop hub`;
 }
@@ -272,9 +330,9 @@ $('refresh').addEventListener('click', async () => {
 // Browsers only let a page open tabs while handling a click, so every tab is
 // opened right here, before anything asynchronous. A browser that blocks
 // pop-ups may still stop all but the first; say so if it does.
-$('open-all').addEventListener('click', () => {
+function openAll(urls) {
   let blocked = 0;
-  for (const url of threadUrls) {
+  for (const url of urls) {
     const w = window.open(url, '_blank');
     if (w) {
       try { w.opener = null; } catch (_) {}
@@ -283,10 +341,12 @@ $('open-all').addEventListener('click', () => {
     }
   }
   notice = blocked
-    ? `⚠ Your browser blocked ${blocked} of ${threadUrls.length} tabs. Allow pop-ups for this page, then try again.`
+    ? `⚠ Your browser blocked ${blocked} of ${urls.length} tabs. Allow pop-ups for this page, then try again.`
     : '';
   show('notice', notice);
-});
+}
+
+$('open-all').addEventListener('click', () => openAll(threadUrls));
 
 // The same pill the PR pages show: "restart" once the pr-loop binary has
 // been rebuilt (so the hub would pick it up), else "reload" once the hub has

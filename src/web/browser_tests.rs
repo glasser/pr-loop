@@ -1090,15 +1090,15 @@ fn inbox_page_lists_threads_and_review_requests_as_text() {
         serde_json::json!([
             {"tag": "A", "href": "https://github.com/acme/widgets/pull/42", "target": "_blank", "rel": "noopener noreferrer",
              "title": "Add a frobnicator", "last": "alice commented: words from alice",
-             "meta": "acme/widgets#42 · mentioned · 5m"},
+             "meta": "#42 · mentioned · 5m"},
             {"tag": "A", "href": "https://github.com/acme/widgets/pull/43", "target": "_blank", "rel": "noopener noreferrer",
              "title": r#"<img src=x onerror="window.__pwned = 1"> & <b>bold</b>"#,
              "last": "mallory reviewed: <script>window.__pwned = 2</script>",
-             "meta": "acme/widgets#43 · yours · 2h"},
+             "meta": "#43 · yours · 2h"},
             // not a GitHub URL: shown, but not a link
             {"tag": "DIV", "href": null, "target": null, "rel": null,
              "title": "No link for this one", "last": "bob merged",
-             "meta": "acme/widgets#44 · merged/closed · 3d"},
+             "meta": "#44 · merged/closed · 3d"},
         ])
     );
     let reviews = js_json(
@@ -1108,7 +1108,7 @@ fn inbox_page_lists_threads_and_review_requests_as_text() {
     );
     assert_eq!(
         reviews,
-        serde_json::json!([["https://github.com/acme/gadgets/pull/8", "Please <i>look</i>", "acme/gadgets#8 · carol · 5h"]])
+        serde_json::json!([["https://github.com/acme/gadgets/pull/8", "Please <i>look</i>", "#8 · carol · 5h"]])
     );
 
     // Nothing from the inbox became markup or ran.
@@ -1132,6 +1132,83 @@ fn inbox_page_lists_threads_and_review_requests_as_text() {
     assert_eq!(js_string(&tab, "document.title"), "Inbox 3 · 1 rev · pr-loop hub");
     // no "new"/unread marking of any kind
     assert!(!js_string(&tab, "document.querySelector('main').textContent").to_lowercase().contains("unread"));
+}
+
+/// Threads (and review requests) are grouped by org, then repo, both
+/// alphabetical whatever the case; rows keep their newest-first order within
+/// a repo. An org with one repo gets one "org/repo" heading; with several, an
+/// org heading over a heading per repo. A repo with several links gets its
+/// own "open all".
+#[test]
+fn inbox_page_groups_by_org_then_repo() {
+    let now = unix_now();
+    let iso = crate::inbox::rules::iso;
+    let in_repo = |id: &str, repo: &str, number: &str, ago: u64| {
+        let mut t = inbox_thread(id, number, &format!("{repo} {number}"), "mention", iso(now - ago));
+        t.repo = repo.into();
+        t.url = format!("https://github.com/{repo}/pull/{number}");
+        t
+    };
+    let mut cache = sample_inbox();
+    // newest first, as the inbox keeps them
+    cache.threads = vec![
+        in_repo("1", "zeta/solo", "1", 60),
+        in_repo("2", "acme/widgets", "2", 120),
+        in_repo("3", "Acme/apps", "3", 180),
+        in_repo("4", "acme/widgets", "4", 240),
+        in_repo("5", "beta/thing", "5", 300),
+    ];
+    let base = hub_with_inbox_cache(Some(write_inbox_cache("browser-inbox-groups", &cache)));
+    let browser = Browser::default().expect("launch/fetch Chromium");
+    let tab = browser.new_tab().expect("open tab");
+    navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .thread");
+
+    // headings and rows, in page order
+    let outline = |section: &str| {
+        js_json(
+            &tab,
+            &format!(
+                "[...document.querySelectorAll('#{section} .org, #{section} .repo, #{section} .item')].map(n =>
+                    n.classList.contains('org') ? 'org ' + n.textContent
+                    : n.classList.contains('repo') ? (n.classList.contains('top') ? 'top ' : 'repo ')
+                        + n.querySelector('.name').textContent + ' ' + n.querySelector('.count').textContent
+                        + (n.querySelector('button') ? ' +open' : '')
+                    : '  ' + n.querySelector('.title').textContent)"
+            ),
+        )
+    };
+    assert_eq!(
+        outline("threads"),
+        serde_json::json!([
+            "org acme",
+            "repo apps 1",
+            "  Acme/apps 3",
+            "repo widgets 2 +open",
+            "  acme/widgets 2",
+            "  acme/widgets 4",
+            "top beta/thing 1",
+            "  beta/thing 5",
+            "top zeta/solo 1",
+            "  zeta/solo 1",
+        ])
+    );
+    assert_eq!(outline("reviews"), serde_json::json!(["top acme/gadgets 1", "  Please <i>look</i>"]));
+    // the top "open all" still opens everything newest first
+    assert_eq!(js_json(&tab, "threadUrls.map(u => u.split('/').pop())"), serde_json::json!(["1", "2", "3", "4", "5"]));
+
+    // the repo's "open all": its rows, in the order shown, from the one click
+    tab.evaluate(
+        "window.__opened = [];
+         window.open = (url) => { window.__opened.push(url); return {}; };",
+        false,
+    )
+    .expect("stub window.open");
+    tab.find_element("#threads .open-repo").expect("repo open all").click().expect("click");
+    wait_for_js(&tab, "window.__opened.length > 0");
+    assert_eq!(
+        js_json(&tab, "window.__opened"),
+        serde_json::json!(["https://github.com/acme/widgets/pull/2", "https://github.com/acme/widgets/pull/4"])
+    );
 }
 
 #[test]
