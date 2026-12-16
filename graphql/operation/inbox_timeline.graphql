@@ -2,6 +2,9 @@ query InboxTimeline($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issueOrPullRequest(number: $number) {
       ... on PullRequest {
+        author {
+          login
+        }
         timelineItems(
           last: 20
           itemTypes: [
@@ -87,6 +90,9 @@ query InboxTimeline($owner: String!, $name: String!, $number: Int!) {
         }
       }
       ... on Issue {
+        author {
+          login
+        }
         timelineItems(last: 20, itemTypes: [ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT]) {
           nodes {
             __typename

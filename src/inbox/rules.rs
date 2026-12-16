@@ -161,6 +161,7 @@ pub fn thread_from_notification(n: &Value) -> Option<Thread> {
             .filter(|c| c.is_ascii_digit())
             .collect(),
         title: strip_control(str_at(n, &["subject", "title"]).unwrap_or("")),
+        author: None,
         kind: str_at(n, &["subject", "type"]).unwrap_or("").to_string(),
         repo_id: digits(n.get("repository").and_then(|r| r.get("id"))),
         page: if is_github_page_url(&base) { base } else { String::new() },
@@ -397,9 +398,10 @@ pub fn is_hidden_once_shown(t: &Thread) -> bool {
 
 /// The key `last`/`activity` are cached under: they're recomputed when the
 /// thread's updated_at (or whether its reason is core) changes, or the bot
-/// rules do. (Bump the leading version when the rules in this file change.)
+/// rules do. (Bump the leading version when the rules in this file, or what
+/// a timeline fetch records, change: p3 started recording who opened it.)
 pub fn last_key(t: &Thread, bots: &BotRules) -> String {
-    format!("p2.{}:{}@{}@{}", bots.fingerprint, t.id, t.updated_at, is_core_reason(&t.reason))
+    format!("p3.{}:{}@{}@{}", bots.fingerprint, t.id, t.updated_at, is_core_reason(&t.reason))
 }
 
 /// The open PRs that request your review personally and not through
@@ -1084,7 +1086,7 @@ mod tests {
         let t = thread(notification());
         let none = BotRules::new(&[], None).unwrap();
         let k = last_key(&t, &none);
-        assert!(k.starts_with("p2.") && k.ends_with(":1001@2026-03-01T10:00:00Z@true"), "{k}");
+        assert!(k.starts_with("p3.") && k.ends_with(":1001@2026-03-01T10:00:00Z@true"), "{k}");
         assert_eq!(last_key(&t, &BotRules::new(&[String::new()], Some("")).unwrap()), k);
         let mut t2 = t.clone();
         t2.updated_at = "2026-03-01T10:00:01Z".into();

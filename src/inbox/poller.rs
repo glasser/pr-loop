@@ -37,7 +37,7 @@
 // reason to the error file; a failed per-thread call (timeline, issue id)
 // just keeps that thread's previous answer and tries again next cycle.
 
-use super::client::{InboxClient, NotificationQuery, Validators, Viewer};
+use super::client::{InboxClient, NotificationQuery, Timeline, Validators, Viewer};
 use super::rules::{self, BotRules, WindowKind};
 use super::{referrer, Cache, Review, Thread, Window};
 use anyhow::{Context, Result};
@@ -294,6 +294,7 @@ fn attempt(
                 t.activity = t.activity.take().or_else(|| o.activity.clone());
                 t.last = t.last.take().or_else(|| o.last.clone());
                 t.last_key = t.last_key.take().or_else(|| o.last_key.clone());
+                t.author = t.author.take().or_else(|| o.author.clone());
                 t.referrer = t.referrer.take().or_else(|| o.referrer.clone());
             }
             if seen.contains(&t.id) {
@@ -372,7 +373,8 @@ fn attempt(
     Ok(Some(Next { threads, shown, participated, reviews, full_at, since_at }))
 }
 
-/// Recomputes `last`/`activity` for every PR/issue thread whose key changed
+/// Recomputes `last`/`activity` (and learns who opened it) for every
+/// PR/issue thread whose key changed
 /// (one GraphQL call each, a few at a time). A thread whose call fails keeps
 /// what it had, old key included, so it's tried again next cycle.
 fn refresh_activity(threads: &mut [Thread], client: &dyn InboxClient, me: &str, bots: &BotRules) {
@@ -395,7 +397,7 @@ fn refresh_activity(threads: &mut [Thread], client: &dyn InboxClient, me: &str, 
         return;
     }
     let next_job = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Vec<Value>>>> = Mutex::new(vec![None; jobs.len()]);
+    let results: Mutex<Vec<Option<Timeline>>> = Mutex::new(vec![None; jobs.len()]);
     std::thread::scope(|scope| {
         for _ in 0..TIMELINE_WORKERS.min(jobs.len()) {
             scope.spawn(|| loop {
@@ -406,9 +408,12 @@ fn refresh_activity(threads: &mut [Thread], client: &dyn InboxClient, me: &str, 
             });
         }
     });
-    for (job, nodes) in jobs.iter().zip(results.into_inner().unwrap()) {
-        let Some(nodes) = nodes else { continue };
+    for (job, timeline) in jobs.iter().zip(results.into_inner().unwrap()) {
+        let Some(Timeline { author, nodes }) = timeline else { continue };
         let t = &mut threads[job.index];
+        if let Some(author) = author.map(|a| clean_login(&a)).filter(|a| !a.is_empty()) {
+            t.author = Some(author);
+        }
         // A timeline with nothing worth a line leaves the thread as it was
         // (shown, if it never had activity: say, an issue that mentions you
         // in its description).
@@ -418,6 +423,11 @@ fn refresh_activity(threads: &mut [Thread], client: &dyn InboxClient, me: &str, 
         }
         t.last_key = Some(rules::last_key(t, bots));
     }
+}
+
+/// A login as shown: GitHub's are letters, digits and dashes (plus "[bot]").
+fn clean_login(login: &str) -> String {
+    login.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '[' | ']')).take(64).collect()
 }
 
 /// Points a thread's link at its page with GitHub's notification bar, given
@@ -1208,6 +1218,28 @@ mod tests {
         assert_eq!(mode, Mode::Light);
         assert_eq!(count(&client.take_calls(), "timeline"), 1);
         assert_eq!(ids(&cache.threads), ["1"]);
+    }
+
+    #[test]
+    fn threads_learn_who_opened_them_and_keep_it() {
+        let dir = tempdir("author");
+        let client = FakeInboxClient::new();
+        add(&client, "1", 1, "mention", T0 - 500, "alice");
+        client.with(|s| {
+            s.authors.insert("acme/widgets#1".into(), "bob<script>".into());
+        });
+        let mut state = State::default();
+        let (cache, _) = cycle(&mut state, &client, &dir, T0);
+        assert_eq!(cache.threads[0].author.as_deref(), Some("bobscript"));
+        assert!(super::super::view::to_json(&cache, None).contains(r#""author":"bobscript""#));
+
+        // A newer notification whose timeline can't be fetched keeps the opener.
+        client.with(|s| {
+            s.notifications[0] = FakeNotification { json: notification("1", 1, "mention", T0 + 30), notified_at: T0 + 30, done: false };
+            s.failing.insert("timeline".into());
+        });
+        let (cache, _) = cycle(&mut state, &client, &dir, T0 + 60);
+        assert_eq!(cache.threads[0].author.as_deref(), Some("bobscript"));
     }
 
     #[test]

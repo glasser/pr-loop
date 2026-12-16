@@ -53,6 +53,16 @@ pub struct NotificationQuery {
     pub before: Option<String>,
 }
 
+/// What graphql/operation/inbox_timeline.graphql returns about a PR/issue.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Timeline {
+    /// Who opened it (`None` for a deleted account).
+    pub author: Option<String>,
+    /// The newest timeline items, oldest first, in the shape of the query's
+    /// `nodes`.
+    pub nodes: Vec<Value>,
+}
+
 pub trait InboxClient: Send + Sync {
     fn viewer(&self) -> Result<Viewer>;
 
@@ -69,9 +79,8 @@ pub trait InboxClient: Send + Sync {
     /// is a search qualifier like `reviewed-by` or `commenter`.
     fn participated(&self, qualifier: &str, updated_since: &str) -> Result<Vec<String>>;
 
-    /// The newest timeline items of a PR/issue, oldest first, in the shape
-    /// of graphql/operation/inbox_timeline.graphql's `nodes`.
-    fn timeline(&self, owner: &str, name: &str, number: u64) -> Result<Vec<Value>>;
+    /// Who opened a PR/issue, and its newest timeline items.
+    fn timeline(&self, owner: &str, name: &str, number: u64) -> Result<Timeline>;
 
     /// The database id of a PR/issue's issue.
     fn issue_id(&self, repo: &str, number: &str) -> Result<u64>;
@@ -353,12 +362,15 @@ impl InboxClient for RealInboxClient {
         }
     }
 
-    fn timeline(&self, owner: &str, name: &str, number: u64) -> Result<Vec<Value>> {
+    fn timeline(&self, owner: &str, name: &str, number: u64) -> Result<Timeline> {
         let mut data = self.graphql("timeline", TIMELINE_QUERY, json!({"owner": owner, "name": name, "number": number}))?;
-        match data["repository"]["issueOrPullRequest"]["timelineItems"]["nodes"].take() {
-            Value::Array(nodes) => Ok(nodes),
-            _ => Ok(Vec::new()),
-        }
+        let subject = &mut data["repository"]["issueOrPullRequest"];
+        let author = subject["author"]["login"].as_str().map(str::to_string);
+        let nodes = match subject["timelineItems"]["nodes"].take() {
+            Value::Array(nodes) => nodes,
+            _ => Vec::new(),
+        };
+        Ok(Timeline { author, nodes })
     }
 
     fn issue_id(&self, repo: &str, number: &str) -> Result<u64> {
@@ -412,6 +424,8 @@ pub mod fake {
         pub participated: Vec<(String, String)>,
         /// keyed "owner/name#123"
         pub timelines: HashMap<String, Vec<Value>>,
+        /// Who opened each PR/issue, by the same key as `timelines`.
+        pub authors: HashMap<String, String>,
         pub issue_ids: HashMap<String, u64>,
         pub discussion_ids: HashMap<String, u64>,
         pub reviews: Vec<Value>,
@@ -435,6 +449,7 @@ pub mod fake {
                     poll_interval: None,
                     participated: Vec::new(),
                     timelines: HashMap::new(),
+                    authors: HashMap::new(),
                     issue_ids: HashMap::new(),
                     discussion_ids: HashMap::new(),
                     reviews: Vec::new(),
@@ -503,10 +518,13 @@ pub mod fake {
             Ok(state.participated.iter().filter(|(q, _)| q == qualifier).map(|(_, k)| k.clone()).collect())
         }
 
-        fn timeline(&self, owner: &str, name: &str, number: u64) -> Result<Vec<Value>> {
+        fn timeline(&self, owner: &str, name: &str, number: u64) -> Result<Timeline> {
             let key = format!("{}/{}#{}", owner, name, number);
             let state = self.call(format!("timeline {}", key))?;
-            Ok(state.timelines.get(&key).cloned().unwrap_or_default())
+            Ok(Timeline {
+                author: state.authors.get(&key).cloned(),
+                nodes: state.timelines.get(&key).cloned().unwrap_or_default(),
+            })
         }
 
         fn issue_id(&self, repo: &str, number: &str) -> Result<u64> {
@@ -759,17 +777,19 @@ mod tests {
     }
 
     #[test]
-    fn timeline_returns_nodes_or_nothing() {
+    fn timeline_returns_author_and_nodes_or_nothing() {
         let (base, seen) = stub(|req, _| {
             if req.body.contains("\"number\":7") {
-                ok(r#"{"data": {"repository": {"issueOrPullRequest": {"timelineItems": {"nodes": [{"__typename": "IssueComment"}]}}}}}"#)
+                ok(r#"{"data": {"repository": {"issueOrPullRequest": {"author": {"login": "alice"},
+                       "timelineItems": {"nodes": [{"__typename": "IssueComment"}]}}}}}"#)
             } else {
                 ok(r#"{"data": {"repository": {"issueOrPullRequest": null}}}"#)
             }
         });
         let c = client(&base);
-        assert_eq!(c.timeline("acme", "widgets", 7).unwrap().len(), 1);
-        assert!(c.timeline("acme", "widgets", 8).unwrap().is_empty());
+        let t = c.timeline("acme", "widgets", 7).unwrap();
+        assert_eq!((t.author.as_deref(), t.nodes.len()), (Some("alice"), 1));
+        assert_eq!(c.timeline("acme", "widgets", 8).unwrap(), Timeline::default());
         let body: Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
         assert_eq!(body["variables"], json!({"owner": "acme", "name": "widgets", "number": 7}));
     }

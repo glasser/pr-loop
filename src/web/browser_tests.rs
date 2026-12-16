@@ -1002,6 +1002,7 @@ fn inbox_thread(id: &str, number: &str, title: &str, reason: &str, updated_at: S
         updated_at,
         last_read_at: None,
         repo: "acme/widgets".into(),
+        author: None,
         number: number.into(),
         title: title.into(),
         kind: "PullRequest".into(),

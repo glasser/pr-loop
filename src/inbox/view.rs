@@ -98,6 +98,8 @@ struct JsonThread<'a> {
     repo: &'a str,
     number: &'a str,
     title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: &'a Option<String>,
     url: &'a str,
     last: &'a Option<Last>,
 }
@@ -116,6 +118,7 @@ pub fn to_json(cache: &Cache, error: Option<&str>) -> String {
                 repo: &t.repo,
                 number: &t.number,
                 title: &t.title,
+                author: &t.author,
                 url: &t.url,
                 last: &t.last,
             })
@@ -183,6 +186,7 @@ mod tests {
             updated_at: "2026-03-01T11:00:00Z".into(),
             last_read_at: None,
             repo: "acme/widgets".into(),
+            author: None,
             number: "42".into(),
             title: format!("Thing {id}"),
             kind: "PullRequest".into(),

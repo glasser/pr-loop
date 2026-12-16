@@ -1238,6 +1238,7 @@ mod tests {
             updated_at: "2026-03-01T11:00:00Z".into(),
             last_read_at: None,
             repo: "acme/widgets".into(),
+            author: None,
             number: "42".into(),
             title: title.into(),
             kind: "PullRequest".into(),

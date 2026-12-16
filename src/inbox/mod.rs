@@ -40,6 +40,9 @@ pub struct Thread {
     /// The PR/issue number, or "" for other kinds of subject.
     pub number: String,
     pub title: String,
+    /// Who opened the PR/issue (from its timeline), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     #[serde(rename = "type")]
     pub kind: String,
     pub repo_id: String,
