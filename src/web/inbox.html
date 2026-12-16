@@ -63,13 +63,13 @@
   .item .who { color: var(--accent); }
   .item .body { color: var(--muted); }
   .item .meta { margin-top: 4px; font-size: 12px; color: var(--muted); }
-  .org { margin: 22px 0 6px; font-size: 15px; font-weight: 600; }
-  .repo { display: flex; align-items: baseline; gap: 8px; margin: 10px 0 6px 12px; font-size: 13px; color: var(--muted); }
-  .repo .name { color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
-  .repo.top { margin: 22px 0 6px; font-size: 15px; }
-  .org:first-child, .repo.top:first-child { margin-top: 4px; }
-  .repo button { font-size: 11px; padding: 0 8px; margin-left: auto; }
-  .org-box .group { margin-left: 24px; }
+  .head { display: flex; align-items: baseline; gap: 8px; margin: 10px 0 6px; font-size: 13px; color: var(--muted); }
+  .head .name { color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+  .head .by::before { content: "by "; }
+  .head.top { margin: 22px 0 6px; font-size: 15px; }
+  .head.top:first-child { margin-top: 4px; }
+  .head button { font-size: 11px; padding: 0 8px; margin-left: auto; }
+  .group.nest { margin-left: 20px; }
   code { background: var(--thread-bg); padding: 2px 5px; border-radius: 4px; }
 </style>
 </head>
@@ -153,58 +153,82 @@ function reviewRow(r) {
   const row = item(str(r.url));
   row.classList.add('review');
   row.append(el('div', 'title', str(r.title)));
-  row.append(el('div', 'meta', `#${str(r.number)} · ${str(r.author)} · ${ago(r.updatedAt)}`));
+  row.append(el('div', 'meta', `#${str(r.number)} · ${ago(r.updatedAt)}`));
   return row;
 }
 
-// Rows grouped by org, then repo, both alphabetical (so groups stay put as
-// things update); within a repo, rows keep their order (newest first). An
-// org with one repo gets a single "org/repo" heading; one with several gets
-// an org heading and a heading per repo under it. A repo with more than one
-// linkable row gets its own "open all".
-const byName = (a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: 'base' });
+// Rows grouped by org, then repo, then who opened the PR/issue, each level
+// alphabetical (so groups stay put as things update); within a group, rows
+// keep their order (newest first). A level with only one group gets no
+// heading of its own: it joins its parent's ("acme/widgets by alice"), so
+// headings nest only where there's a choice. Every heading over more than
+// one link gets its own "open all".
+const LEVELS = [
+  (r) => { const repo = str(r.repo); const i = repo.indexOf('/'); return i < 0 ? repo : repo.slice(0, i); },
+  (r) => { const repo = str(r.repo); const i = repo.indexOf('/'); return i < 0 ? '' : repo.slice(i + 1); },
+  (r) => str(r.author),
+];
+const AUTHOR = 2;
 
-function repoBlock(label, items, rowFn, nested) {
-  const head = el('div', nested ? 'repo' : 'repo top');
-  head.append(el('span', 'name', label), el('span', 'count', String(items.length)));
-  const urls = items.map((r) => str(r.url)).filter((u) => GITHUB_URL.test(u));
+// GitHub's names ignore case, so groups do too; each is labeled the way its
+// first (newest) row spells it. A row with no author (a discussion, say)
+// sorts last.
+function groupsOf(rows, key) {
+  const groups = new Map();
+  for (const r of rows) {
+    const label = key(r);
+    if (!groups.has(label.toLowerCase())) groups.set(label.toLowerCase(), { label, rows: [] });
+    groups.get(label.toLowerCase()).rows.push(r);
+  }
+  return [...groups.values()].sort((a, b) =>
+    (a.label === '') - (b.label === '') || a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
+}
+
+// `parts`: the labels this heading stands for, as [level, label] pairs.
+function heading(parts, rows, top) {
+  const head = el('div', top ? 'head top' : 'head');
+  const names = parts.filter(([level, label]) => level !== AUTHOR && label).map(([, label]) => label);
+  const author = parts.find(([level]) => level === AUTHOR);
+  if (names.length) head.append(el('span', 'name', names.join('/')));
+  if (author) {
+    head.append(names.length
+      ? el('span', 'by', author[1])
+      : el('span', 'name', author[1] || 'others'));
+  }
+  head.append(el('span', 'count', String(rows.length)));
+  const urls = rows.map((r) => str(r.url)).filter((u) => GITHUB_URL.test(u));
   if (urls.length > 1) {
     const b = el('button', 'open-repo', 'open all');
     b.addEventListener('click', () => openAll(urls));
     head.append(b);
   }
-  const box = el('div', 'group');
-  box.append(...items.map(rowFn));
-  return [head, box];
+  return head;
 }
 
-// GitHub's org and repo names ignore case, so groups do too; each is labeled
-// the way its first (newest) row spells it.
-function grouped(rows, rowFn) {
-  const orgs = new Map(); // lowercased org -> [label, Map(lowercased repo -> [label, rows])]
-  for (const r of rows) {
-    const repo = str(r.repo);
-    const slash = repo.indexOf('/');
-    const org = slash < 0 ? repo : repo.slice(0, slash);
-    const name = slash < 0 ? '' : repo.slice(slash + 1);
-    if (!orgs.has(org.toLowerCase())) orgs.set(org.toLowerCase(), [org, new Map()]);
-    const repos = orgs.get(org.toLowerCase())[1];
-    if (!repos.has(name.toLowerCase())) repos.set(name.toLowerCase(), [name, []]);
-    repos.get(name.toLowerCase())[1].push(r);
+// The heading for `parts` (if any) and what's under it, from `level` down.
+function grouped(rows, rowFn, level = 0, parts = [], top = true) {
+  if (!rows.length) return [];
+  while (level < LEVELS.length) {
+    const groups = groupsOf(rows, LEVELS[level]);
+    if (groups.length > 1) break;
+    // the author level is silent when nobody's known
+    if (!(level === AUTHOR && groups[0].label === '')) parts = [...parts, [level, groups[0].label]];
+    level++;
   }
   const out = [];
-  for (const [org, repoMap] of [...orgs.values()].sort(byName)) {
-    const repos = [...repoMap.values()].sort(byName);
-    if (repos.length === 1) {
-      const [name, items] = repos[0];
-      out.push(...repoBlock(name ? `${org}/${name}` : org, items, rowFn, false));
-      continue;
+  if (parts.length) out.push(heading(parts, rows, top));
+  const box = el('div', 'group');
+  if (level === LEVELS.length) {
+    box.append(...rows.map(rowFn));
+  } else {
+    const nested = parts.length > 0;
+    if (nested) box.classList.add('nest');
+    for (const g of groupsOf(rows, LEVELS[level])) {
+      box.append(...grouped(g.rows, rowFn, level + 1, [[level, g.label]], !nested));
     }
-    const box = el('div', 'org-box');
-    box.append(el('div', 'org', org));
-    for (const [name, items] of repos) box.append(...repoBlock(name, items, rowFn, true));
-    out.push(box);
   }
+  if (!parts.length) return [...box.childNodes];
+  out.push(box);
   return out;
 }
 

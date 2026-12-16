@@ -1109,7 +1109,7 @@ fn inbox_page_lists_threads_and_review_requests_as_text() {
     );
     assert_eq!(
         reviews,
-        serde_json::json!([["https://github.com/acme/gadgets/pull/8", "Please <i>look</i>", "#8 · carol · 5h"]])
+        serde_json::json!([["https://github.com/acme/gadgets/pull/8", "Please <i>look</i>", "#8 · 5h"]])
     );
 
     // Nothing from the inbox became markup or ran.
@@ -1141,74 +1141,88 @@ fn inbox_page_lists_threads_and_review_requests_as_text() {
 /// org heading over a heading per repo. A repo with several links gets its
 /// own "open all".
 #[test]
-fn inbox_page_groups_by_org_then_repo() {
+fn inbox_page_groups_by_org_then_repo_then_author() {
     let now = unix_now();
     let iso = crate::inbox::rules::iso;
-    let in_repo = |id: &str, repo: &str, number: &str, ago: u64| {
+    let in_repo = |id: &str, repo: &str, number: &str, author: Option<&str>, ago: u64| {
         let mut t = inbox_thread(id, number, &format!("{repo} {number}"), "mention", iso(now - ago));
         t.repo = repo.into();
+        t.author = author.map(str::to_string);
         t.url = format!("https://github.com/{repo}/pull/{number}");
         t
     };
     let mut cache = sample_inbox();
     // newest first, as the inbox keeps them
     cache.threads = vec![
-        in_repo("1", "zeta/solo", "1", 60),
-        in_repo("2", "acme/widgets", "2", 120),
-        in_repo("3", "Acme/apps", "3", 180),
-        in_repo("4", "acme/widgets", "4", 240),
-        in_repo("5", "beta/thing", "5", 300),
+        in_repo("1", "zeta/solo", "1", Some("alice"), 60),
+        in_repo("2", "acme/widgets", "2", Some("bob"), 120),
+        in_repo("3", "Acme/apps", "3", None, 180),
+        in_repo("4", "acme/widgets", "4", Some("Alice"), 240),
+        in_repo("5", "beta/thing", "5", Some("carol"), 300),
+        in_repo("6", "acme/widgets", "6", Some("alice"), 360),
+        in_repo("7", "beta/thing", "7", None, 420),
     ];
     let base = hub_with_inbox_cache(Some(write_inbox_cache("browser-inbox-groups", &cache)));
     let browser = Browser::default().expect("launch/fetch Chromium");
     let tab = browser.new_tab().expect("open tab");
     navigate_and_wait_for(&tab, &format!("{base}/inbox"), "#threads .thread");
 
-    // headings and rows, in page order
+    // headings and rows, in page order, indented by nesting
     let outline = |section: &str| {
         js_json(
             &tab,
             &format!(
-                "[...document.querySelectorAll('#{section} .org, #{section} .repo, #{section} .item')].map(n =>
-                    n.classList.contains('org') ? 'org ' + n.textContent
-                    : n.classList.contains('repo') ? (n.classList.contains('top') ? 'top ' : 'repo ')
-                        + n.querySelector('.name').textContent + ' ' + n.querySelector('.count').textContent
-                        + (n.querySelector('button') ? ' +open' : '')
-                    : '  ' + n.querySelector('.title').textContent)"
+                "[...document.querySelectorAll('#{section} .head, #{section} .item')].map(n => {{
+                    let depth = 0;
+                    for (let p = n.parentElement; p; p = p.parentElement) if (p.classList.contains('nest')) depth++;
+                    const pad = '  '.repeat(depth);
+                    if (!n.classList.contains('head')) return pad + '- ' + n.querySelector('.title').textContent;
+                    return pad + (n.classList.contains('top') ? '# ' : '## ')
+                        + [...n.querySelectorAll('.name, .by')].map(x => (x.classList.contains('by') ? 'by ' : '') + x.textContent).join(' ')
+                        + ' (' + n.querySelector('.count').textContent + ')'
+                        + (n.querySelector('button') ? ' +open' : '');
+                }})"
             ),
         )
     };
     assert_eq!(
         outline("threads"),
         serde_json::json!([
-            "org acme",
-            "repo apps 1",
-            "  Acme/apps 3",
-            "repo widgets 2 +open",
-            "  acme/widgets 2",
-            "  acme/widgets 4",
-            "top beta/thing 1",
-            "  beta/thing 5",
-            "top zeta/solo 1",
-            "  zeta/solo 1",
+            "# acme (4) +open",
+            "  ## apps (1)",
+            "  - Acme/apps 3",
+            "  ## widgets (3) +open",
+            "    ## Alice (2) +open",
+            "    - acme/widgets 4",
+            "    - acme/widgets 6",
+            "    ## bob (1)",
+            "    - acme/widgets 2",
+            "# beta/thing (2) +open",
+            "  ## carol (1)",
+            "  - beta/thing 5",
+            "  ## others (1)",
+            "  - beta/thing 7",
+            "# zeta/solo by alice (1)",
+            "- zeta/solo 1",
         ])
     );
-    assert_eq!(outline("reviews"), serde_json::json!(["top acme/gadgets 1", "  Please <i>look</i>"]));
+    assert_eq!(outline("reviews"), serde_json::json!(["# acme/gadgets by carol (1)", "- Please <i>look</i>"]));
     // the top "open all" still opens everything newest first
-    assert_eq!(js_json(&tab, "threadUrls.map(u => u.split('/').pop())"), serde_json::json!(["1", "2", "3", "4", "5"]));
+    assert_eq!(js_json(&tab, "threadUrls.map(u => u.split('/').pop())"), serde_json::json!(["1", "2", "3", "4", "5", "6", "7"]));
 
-    // the repo's "open all": its rows, in the order shown, from the one click
+    // a group's "open all": its rows, in the order shown, from the one click
     tab.evaluate(
         "window.__opened = [];
          window.open = (url) => { window.__opened.push(url); return {}; };",
         false,
     )
     .expect("stub window.open");
-    tab.find_element("#threads .open-repo").expect("repo open all").click().expect("click");
+    tab.evaluate("[...document.querySelectorAll('#threads .head')].find(h => h.textContent.startsWith('Alice')).querySelector('button').click()", false)
+        .expect("click Alice's open all");
     wait_for_js(&tab, "window.__opened.length > 0");
     assert_eq!(
         js_json(&tab, "window.__opened"),
-        serde_json::json!(["https://github.com/acme/widgets/pull/2", "https://github.com/acme/widgets/pull/4"])
+        serde_json::json!(["https://github.com/acme/widgets/pull/4", "https://github.com/acme/widgets/pull/6"])
     );
 }
 
@@ -1480,7 +1494,7 @@ fn refresh_button_polls_and_shows_the_result() {
     wait_for_js(&tab, "document.querySelectorAll('#reviews .review').length === 1");
     assert_eq!(
         js_string(&tab, "document.querySelector('#reviews .review').textContent"),
-        "Please look#8 · alice · 2h"
+        "Please look#8 · 2h"
     );
     assert_eq!(js_string(&tab, "document.querySelector('#threads .empty').textContent"), "Nothing here.");
     assert_eq!(js_json(&tab, "document.getElementById('error').hidden"), serde_json::json!(true));
