@@ -223,8 +223,9 @@ export const register: Register = on => {
     // walk with the arrow keys and press Enter, to open it in the browser.
     const open = (url: string) => () => void openInBrowser($, url)
 
-    // Draws groupRows' groups: each heading (with its own "open all" when it
-    // covers more than one link), and what's under it indented.
+    // Draws groupRows' groups: each heading with its count (and, right after
+    // it, its own "open all" when it covers more than one link), and what's
+    // under it indented.
     function grouped<T extends Row>(rows: readonly T[],
                                     row: (item: T, first: boolean) => JSX.Element): JSX.Element[] {
       let first = true
@@ -241,12 +242,13 @@ export const register: Register = on => {
         const names = head.names.join('/')
         return [
           <Box key={`g-${path}`} flexDirection="column" marginTop={nested ? 0 : 1} paddingLeft={nested ? 2 : 0}>
-            <Box flexDirection="row" justifyContent="space-between">
+            <Box flexDirection="row">
               <Text wrap="truncate-end">
                 {names && <Text bold color="magenta">{names}</Text>}
                 {head.author !== undefined && (names
                   ? <Text dimColor> by {head.author}</Text>
                   : <Text bold color="magenta">{head.author}</Text>)}
+                <Text dimColor> {g.rows.length} </Text>
               </Text>
               {g.rows.length > 1 && (
                 <Button key={`open-${path}`} plain dimColor

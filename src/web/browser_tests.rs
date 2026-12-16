@@ -1207,6 +1207,15 @@ fn inbox_page_groups_by_org_then_repo_then_author() {
         ])
     );
     assert_eq!(outline("reviews"), serde_json::json!(["# acme/gadgets by carol (1)", "- Please <i>look</i>"]));
+    // each heading's "open all" sits right after its count, not off at the far right
+    assert_eq!(
+        js_json(
+            &tab,
+            "[...document.querySelectorAll('#threads .head')].filter(h => h.querySelector('button')).map(h =>
+                h.querySelector('button').getBoundingClientRect().left - h.querySelector('.count').getBoundingClientRect().right < 20)"
+        ),
+        serde_json::json!([true, true, true, true])
+    );
     // the top "open all" still opens everything newest first
     assert_eq!(js_json(&tab, "threadUrls.map(u => u.split('/').pop())"), serde_json::json!(["1", "2", "3", "4", "5", "6", "7"]));
 
