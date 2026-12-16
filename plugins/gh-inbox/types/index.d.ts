@@ -6,6 +6,8 @@ export type Thread = {
   repo: string
   number: string
   title: string
+  /** Who opened the PR/issue, when known. */
+  author?: string | null
   url: string
   /** The newest thing someone else did: who did what, and a short snippet. */
   last?: { who: string; what: string; body: string } | null

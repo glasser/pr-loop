@@ -12,57 +12,80 @@ const PANE = {
     isFocused: false,
     bodyColumns: 60,
     placement: 'dock',
-    scroll: { offset: 0, bodyRows: 60 },
+    scroll: { offset: 0, bodyRows: 80 },
     view: {},
   },
 } as const
 
-function thread(repo: string, number: string, title: string): Thread {
+function thread(repo: string, number: string, author: string | null): Thread {
   return {
-    id: `${repo}#${number}`, reason: 'mention', unread: false, updatedAt: '2026-01-01T00:00:00Z',
-    repo, number, title, url: `https://github.com/${repo}/pull/${number}`, last: null,
+    id: number, reason: 'mention', unread: false, updatedAt: '2026-01-01T00:00:00Z',
+    repo, number, title: `${repo} ${number}`, author, url: `https://github.com/${repo}/pull/${number}`, last: null,
   }
 }
 
-function review(repo: string, number: number, title: string): ReviewRequest {
-  return { repo, number, title, author: 'alice', updatedAt: '2026-01-01T00:00:00Z',
+function review(repo: string, number: number, title: string, author: string): ReviewRequest {
+  return { repo, number, title, author, updatedAt: '2026-01-01T00:00:00Z',
     url: `https://github.com/${repo}/pull/${number}` }
 }
 
-test('the pane groups by org, then repo, alphabetically', async ($, on) => {
+test('the pane groups by org, then repo, then opener, nesting only where there is a choice', async ($, on) => {
+  // newest first, as the inbox keeps them
   const inbox: Inbox = {
     threads: [
-      thread('zeta/solo', '1', 'Zeta thing'),
-      thread('acme/widgets', '2', 'Widget newer'),
-      thread('Acme/apps', '3', 'App thing'),
-      thread('acme/widgets', '4', 'Widget older'),
+      thread('zeta/solo', '1', 'alice'),
+      thread('acme/widgets', '2', 'bob'),
+      thread('Acme/apps', '3', null),
+      thread('acme/widgets', '4', 'Alice'),
+      thread('beta/thing', '5', 'carol'),
+      thread('acme/widgets', '6', 'alice'),
+      thread('beta/thing', '7', null),
     ],
-    reviews: [review('beta/tool', 5, 'Review me')],
+    reviews: [review('acme/gadgets', 8, 'Review me', 'carol')],
     fetchedAt: Date.parse('2026-01-01T01:00:00Z') / 1000,
     isLoading: false,
   }
   on('state.get', () => ({ value: { value: { shape: 'inbox-1', value: inbox }, version: 1 } }))
 
   const ui = await $.ui.mount(PANE)
-  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text.trim()).filter(Boolean)
-  const at = (s: string) => texts.indexOf(s)
-
-  // One org with two repos (case differences merged): an org heading, then
-  // its repos, labeled as its first row spells it; single-repo orgs read
-  // "org/repo".
-  for (const s of ['acme', 'apps', 'App thing', 'widgets', 'Widget newer', 'Widget older',
-                   'zeta/solo', 'Zeta thing', 'beta/tool', 'Review me']) {
-    expect(at(s)).toBeGreaterThan(-1)
+  const all = (await ui.findAll({ type: 'Text' })).map(t => t.text.trim())
+  const texts = all.filter(t => t && !t.startsWith('#') && !t.startsWith('as of'))
+  // A Text holding Texts is found just before them: keep the outer one.
+  const outline: string[] = []
+  for (const t of texts) {
+    const outer = outline[outline.length - 1]
+    if (outer !== undefined && outer.includes(t)) continue
+    outline.push(t)
   }
-  expect(at('acme')).toBeLessThan(at('apps'))
-  expect(at('App thing')).toBeLessThan(at('widgets'))
-  expect(at('Widget newer')).toBeLessThan(at('Widget older'))
-  expect(at('Widget older')).toBeLessThan(at('zeta/solo'))
-  expect(at('zeta/solo')).toBeLessThan(at('beta/tool'))
-  expect(texts).toContain('#2 · mentioned · 1h')
+  expect(outline).toEqual([
+    'Inbox 7',
+    'acme',
+    'apps',
+    'Acme/apps 3',
+    'widgets',
+    'Alice',
+    'acme/widgets 4',
+    'acme/widgets 6',
+    'bob',
+    'acme/widgets 2',
+    'beta/thing',
+    'carol',
+    'beta/thing 5',
+    'others',
+    'beta/thing 7',
+    'zeta/solo by alice',
+    'zeta/solo 1',
+    'Review requests 1',
+    'acme/gadgets by carol',
+    'Review me',
+  ])
+  // rows no longer repeat the repo or (for reviews) the author
+  expect(all).toContain('#2 · mentioned · 1h')
+  expect(all).toContain('#8 · 1h')
 
-  // Only the repo with two links gets its own "open all" (beside the top one).
+  // "open all" on each heading over more than one link, beside the top one:
+  // acme, widgets, Alice, beta/thing.
   const buttons = (await ui.findAll({ type: 'Button' })).map(b => b.text.trim())
-  expect(buttons.filter(b => b === 'open all')).toHaveLength(2)
+  expect(buttons.filter(b => b === 'open all')).toHaveLength(5)
   await ui.unmount()
 })
