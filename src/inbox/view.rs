@@ -2,7 +2,7 @@
 // (as text, or with --json for the gh-inbox plugin's pane). None of it ever
 // fetches anything; the hub's poller keeps the cache fresh.
 
-use super::{Cache, Last, Review, Thread};
+use super::{Cache, Last, Review};
 use serde::Serialize;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -175,7 +175,7 @@ pub fn render(cache: &Cache, error: Option<&str>, now: u64) -> String {
 mod tests {
     use super::*;
     use crate::inbox::testutil::tempdir;
-    use crate::inbox::{error_path, Last, Review};
+    use crate::inbox::{error_path, Thread};
     use std::time::SystemTime;
 
     fn thread(id: &str, unread: bool) -> Thread {
