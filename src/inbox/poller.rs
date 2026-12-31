@@ -37,7 +37,7 @@
 // reason to the error file; a failed per-thread call (timeline, issue id)
 // just keeps that thread's previous answer and tries again next cycle.
 
-use super::client::{InboxClient, NotificationQuery, Timeline, Validators, Viewer};
+use super::client::{Discussion, InboxClient, NotificationQuery, Timeline, Validators, Viewer};
 use super::rules::{self, BotRules, WindowKind};
 use super::{referrer, Cache, Review, Thread, Window};
 use anyhow::{Context, Result};
@@ -102,8 +102,17 @@ pub struct State {
     validators: Option<Validators>,
     poll_interval: u64,
     viewer: Option<Viewer>,
-    /// Issue database ids by "owner/name#123", for referrer ids.
-    issue_ids: HashMap<String, u64>,
+    subjects: Subjects,
+}
+
+/// What's been looked up about the threads' subjects, by "owner/name#123"
+/// (issues, PRs and discussions share one sequence of numbers per repo).
+#[derive(Default)]
+struct Subjects {
+    /// Issue database ids (a PR goes by its issue's), for referrer ids.
+    issues: HashMap<String, u64>,
+    /// Discussions' database ids and real pages.
+    discussions: HashMap<String, Discussion>,
 }
 
 impl State {
@@ -172,9 +181,9 @@ pub fn run_cycle(
         Mode::Light
     };
     let mut windows = WindowCache::new();
-    let mut issue_ids = std::mem::take(&mut state.issue_ids);
+    let mut subjects = std::mem::take(&mut state.subjects);
     let result = loop {
-        match attempt(state, client, settings, &viewer, now, mode, &mut windows, &mut issue_ids) {
+        match attempt(state, client, settings, &viewer, now, mode, &mut windows, &mut subjects) {
             // A light cycle that finds a thread gone doesn't trust itself: a
             // thread also leaves its window when you're notified about it
             // again, which only a "since" query can tell apart.
@@ -183,7 +192,7 @@ pub fn run_cycle(
             Err(e) => break Err(e),
         }
     };
-    state.issue_ids = issue_ids;
+    state.subjects = subjects;
     let next = result?;
 
     let (shown, hidden): (Vec<Thread>, Vec<Thread>) =
@@ -217,7 +226,7 @@ fn attempt(
     now: u64,
     mode: Mode,
     windows: &mut WindowCache,
-    issue_ids: &mut HashMap<String, u64>,
+    subjects: &mut Subjects,
 ) -> Result<Option<Next>> {
     let old: HashMap<&str, &Thread> = state.threads.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut seen: HashSet<String> = HashSet::new();
@@ -367,7 +376,7 @@ fn attempt(
         .map(|t| t.id.clone())
         .collect();
     for t in threads.iter_mut().filter(|t| shown.contains(&t.id)) {
-        add_notification_link(t, client, viewer, issue_ids);
+        add_notification_link(t, client, viewer, subjects);
     }
 
     Ok(Some(Next { threads, shown, participated, reviews, full_at, since_at }))
@@ -433,35 +442,45 @@ fn clean_login(login: &str) -> String {
 /// Points a thread's link at its page with GitHub's notification bar, given
 /// its referrer id (which costs one API call the first time: the issue's or
 /// discussion's database id).
-fn add_notification_link(t: &mut Thread, client: &dyn InboxClient, viewer: &Viewer, subject_ids: &mut HashMap<String, u64>) {
+///
+/// A discussion is looked up once per run even when its referrer id came from
+/// the cache file, because the lookup also says where its page is: an
+/// organization's discussions live at `/orgs/{org}/discussions/{n}`, and the
+/// redirect there from the repo's URL drops the query string, and the
+/// notification bar with it.
+fn add_notification_link(t: &mut Thread, client: &dyn InboxClient, viewer: &Viewer, subjects: &mut Subjects) {
     let is_discussion = t.kind == "Discussion" && !t.number.is_empty();
     if !(rules::has_timeline(t) || is_discussion) || t.repo_id.is_empty() || t.page.is_empty() {
         return;
     }
-    if t.referrer.as_deref().is_none_or(|r| !referrer::is_referrer_id(r)) {
-        // (issues, PRs and discussions share one sequence of numbers per repo)
-        let key = rules::participation_key(&t.repo, &t.number);
-        let id = match subject_ids.get(&key) {
-            Some(id) => *id,
-            None => {
-                let fetched = if is_discussion {
-                    client.discussion_id(&t.repo, &t.number)
-                } else {
-                    client.issue_id(&t.repo, &t.number)
-                };
-                match fetched {
-                    Ok(id) => {
-                        subject_ids.insert(key, id);
-                        id
-                    }
-                    Err(_) => return,
-                }
+    let key = rules::participation_key(&t.repo, &t.number);
+    if is_discussion {
+        if !subjects.discussions.contains_key(&key) {
+            if let Ok(d) = client.discussion(&t.repo, &t.number) {
+                subjects.discussions.insert(key.clone(), d);
             }
+        }
+        if let Some(d) = subjects.discussions.get(&key) {
+            if rules::is_github_page_url(&d.page) {
+                t.page = d.page.clone();
+            }
+            let subject = referrer::Subject::Discussion(d.id);
+            t.referrer = Some(referrer::notification_referrer_id(viewer.id, &t.repo_id, subject));
+        }
+    } else if t.referrer.as_deref().is_none_or(|r| !referrer::is_referrer_id(r)) {
+        let id = match subjects.issues.get(&key) {
+            Some(id) => *id,
+            None => match client.issue_id(&t.repo, &t.number) {
+                Ok(id) => {
+                    subjects.issues.insert(key, id);
+                    id
+                }
+                Err(_) => return,
+            },
         };
-        let subject = if is_discussion { referrer::Subject::Discussion(id) } else { referrer::Subject::Issue(id) };
-        t.referrer = Some(referrer::notification_referrer_id(viewer.id, &t.repo_id, subject));
+        t.referrer = Some(referrer::notification_referrer_id(viewer.id, &t.repo_id, referrer::Subject::Issue(id)));
     }
-    if let Some(r) = &t.referrer {
+    if let Some(r) = t.referrer.as_deref().filter(|r| referrer::is_referrer_id(r)) {
         t.url = rules::thread_url(&t.page, r, &t.anchor);
     }
 }
@@ -760,7 +779,8 @@ mod tests {
         n["subject"]["url"] = json!("https://api.github.com/repos/acme/widgets/discussions/5");
         client.with(|s| {
             s.notifications.push(FakeNotification { json: n, notified_at: T0 - 500, done: false });
-            s.discussion_ids.insert("acme/widgets#5".into(), 4242);
+            let page = "https://github.com/acme/widgets/discussions/5".into();
+            s.discussions.insert("acme/widgets#5".into(), Discussion { id: 4242, page });
         });
         let mut state = State::default();
         let (cache, _) = cycle(&mut state, &client, &dir, T0);
@@ -768,9 +788,61 @@ mod tests {
         assert_eq!(cache.threads[0].referrer.as_deref(), Some(referrer.as_str()));
         assert_eq!(cache.threads[0].url, rules::thread_url("https://github.com/acme/widgets/discussions/5", &referrer, ""));
         let calls = client.take_calls();
-        assert_eq!(count(&calls, "discussion_id acme/widgets#5"), 1);
+        assert_eq!(count(&calls, "discussion acme/widgets#5"), 1);
         assert_eq!(count(&calls, "issue_id"), 0);
         assert_eq!(count(&calls, "timeline"), 0);
+    }
+
+    /// An organization's discussions live at /orgs/{org}/discussions/{n}; the
+    /// redirect there from the repo's URL drops the query string, so the link
+    /// has to go to the real page.
+    #[test]
+    fn org_discussions_link_to_their_real_page() {
+        let dir = tempdir("orgdiscussion");
+        let client = FakeInboxClient::new();
+        let mut n = notification("1", 5, "mention", T0 - 500);
+        n["subject"]["type"] = json!("Discussion");
+        n["subject"]["url"] = json!("https://api.github.com/repos/acme/widgets/discussions/5");
+        let page = "https://github.com/orgs/acme/discussions/5";
+        client.with(|s| {
+            s.notifications.push(FakeNotification { json: n, notified_at: T0 - 500, done: false });
+            s.discussions.insert("acme/widgets#5".into(), Discussion { id: 4242, page: page.into() });
+        });
+        let referrer = referrer::notification_referrer_id(12345, "777", referrer::Subject::Discussion(4242));
+        let url = rules::thread_url(page, &referrer, "");
+        let mut state = State::default();
+        let (cache, _) = cycle(&mut state, &client, &dir, T0);
+        assert_eq!(cache.threads[0].url, url);
+        assert_eq!(count(&client.take_calls(), "discussion acme/widgets#5"), 1);
+
+        // Later cycles keep the page without asking again.
+        let (cache, _) = cycle(&mut state, &client, &dir, T0 + 60);
+        assert_eq!(cache.threads[0].url, url);
+        assert_eq!(count(&client.take_calls(), "discussion "), 0);
+
+        // A cache file written before the page was known (referrer id, repo
+        // URL) is put right after a restart, with one lookup.
+        let mut old = cache.clone();
+        old.threads[0].page = "https://github.com/acme/widgets/discussions/5".into();
+        old.threads[0].url = rules::thread_url(&old.threads[0].page, &referrer, "");
+        let mut state = State::from_cache(Some(old));
+        let (cache, _) = cycle(&mut state, &client, &dir, T0 + 120);
+        assert_eq!(cache.threads[0].url, url);
+        assert_eq!(count(&client.take_calls(), "discussion acme/widgets#5"), 1);
+    }
+
+    #[test]
+    fn discussion_lookup_failure_leaves_the_plain_link() {
+        let dir = tempdir("nodiscussion");
+        let client = FakeInboxClient::new();
+        let mut n = notification("1", 5, "mention", T0 - 500);
+        n["subject"]["type"] = json!("Discussion");
+        n["subject"]["url"] = json!("https://api.github.com/repos/acme/widgets/discussions/5");
+        client.with(|s| s.notifications.push(FakeNotification { json: n, notified_at: T0 - 500, done: false }));
+        let mut state = State::default();
+        let (cache, _) = cycle(&mut state, &client, &dir, T0);
+        assert_eq!(cache.threads[0].referrer, None);
+        assert_eq!(cache.threads[0].url, "https://github.com/acme/widgets/discussions/5");
     }
 
     #[test]

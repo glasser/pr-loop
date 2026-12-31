@@ -54,6 +54,16 @@ pub struct NotificationQuery {
 }
 
 /// What graphql/operation/inbox_timeline.graphql returns about a PR/issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discussion {
+    /// The database id.
+    pub id: u64,
+    /// `html_url`: where the discussion really lives. Not always
+    /// `/{owner}/{repo}/discussions/{n}`: an organization's discussions are
+    /// at `/orgs/{org}/discussions/{n}`.
+    pub page: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Timeline {
     /// Who opened it (`None` for a deleted account).
@@ -85,8 +95,8 @@ pub trait InboxClient: Send + Sync {
     /// The database id of a PR/issue's issue.
     fn issue_id(&self, repo: &str, number: &str) -> Result<u64>;
 
-    /// The database id of a discussion.
-    fn discussion_id(&self, repo: &str, number: &str) -> Result<u64>;
+    /// A discussion's database id and web page.
+    fn discussion(&self, repo: &str, number: &str) -> Result<Discussion>;
 
     /// Open PRs with a review request for you, in the shape of
     /// graphql/operation/inbox_review_requests.graphql's `nodes`.
@@ -381,12 +391,15 @@ impl InboxClient for RealInboxClient {
         v.get("id").and_then(Value::as_u64).context("issue: no id")
     }
 
-    fn discussion_id(&self, repo: &str, number: &str) -> Result<u64> {
+    fn discussion(&self, repo: &str, number: &str) -> Result<Discussion> {
         let v: Value = self
             .get("discussion", &self.url(&format!("repos/{}/discussions/{}", repo, number)))?
             .json()
             .context("discussion: bad JSON")?;
-        v.get("id").and_then(Value::as_u64).context("discussion: no id")
+        Ok(Discussion {
+            id: v.get("id").and_then(Value::as_u64).context("discussion: no id")?,
+            page: v.get("html_url").and_then(Value::as_str).unwrap_or("").to_string(),
+        })
     }
 
     fn review_requests(&self) -> Result<Vec<Value>> {
@@ -427,7 +440,7 @@ pub mod fake {
         /// Who opened each PR/issue, by the same key as `timelines`.
         pub authors: HashMap<String, String>,
         pub issue_ids: HashMap<String, u64>,
-        pub discussion_ids: HashMap<String, u64>,
+        pub discussions: HashMap<String, Discussion>,
         pub reviews: Vec<Value>,
         /// Calls that fail: a call's log line, or its first word.
         pub failing: HashSet<String>,
@@ -451,7 +464,7 @@ pub mod fake {
                     timelines: HashMap::new(),
                     authors: HashMap::new(),
                     issue_ids: HashMap::new(),
-                    discussion_ids: HashMap::new(),
+                    discussions: HashMap::new(),
                     reviews: Vec::new(),
                     failing: HashSet::new(),
                     calls: Vec::new(),
@@ -533,10 +546,10 @@ pub mod fake {
             state.issue_ids.get(&key).copied().context("issue: HTTP 404")
         }
 
-        fn discussion_id(&self, repo: &str, number: &str) -> Result<u64> {
+        fn discussion(&self, repo: &str, number: &str) -> Result<Discussion> {
             let key = format!("{}#{}", repo, number);
-            let state = self.call(format!("discussion_id {}", key))?;
-            state.discussion_ids.get(&key).copied().context("discussion: HTTP 404")
+            let state = self.call(format!("discussion {}", key))?;
+            state.discussions.get(&key).cloned().context("discussion: HTTP 404")
         }
 
         fn review_requests(&self) -> Result<Vec<Value>> {
@@ -810,14 +823,17 @@ mod tests {
             if req.url == "/repos/acme/widgets/issues/42" {
                 ok(r#"{"id": 9001, "number": 42}"#)
             } else if req.url == "/repos/acme/widgets/discussions/43" {
-                ok(r#"{"id": 9002, "number": 43}"#)
+                ok(r#"{"id": 9002, "number": 43, "html_url": "https://github.com/orgs/acme/discussions/43"}"#)
             } else {
                 ok(r#"{"data": {"search": {"nodes": [{"number": 5}, {"number": 6}]}}}"#)
             }
         });
         let c = client(&base);
         assert_eq!(c.issue_id("acme/widgets", "42").unwrap(), 9001);
-        assert_eq!(c.discussion_id("acme/widgets", "43").unwrap(), 9002);
+        assert_eq!(
+            c.discussion("acme/widgets", "43").unwrap(),
+            Discussion { id: 9002, page: "https://github.com/orgs/acme/discussions/43".into() }
+        );
         assert_eq!(c.review_requests().unwrap().len(), 2);
         assert_eq!(seen.lock().unwrap().len(), 3);
     }
